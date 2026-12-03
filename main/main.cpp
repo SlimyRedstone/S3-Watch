@@ -7,6 +7,7 @@
 #include "boost/thread.hpp"
 // #include "boost/thread/thread.hpp"
 #include "bsp/esp-bsp.h"
+#include "screen.h"
 #include "esp_brookesia.hpp"
 #include "ClockApp.hpp"
 #include "Podometer.hpp"
@@ -18,6 +19,7 @@
 #include "./dark/stylesheet.hpp"
 #include "esp_lib_utils.h"
 #include "esp_heap_caps.h"
+#include "esp_ota_ops.h"
 #include "esp_pm.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -31,7 +33,31 @@ using namespace esp_brookesia::systems::phone;
 
 constexpr bool EXAMPLE_SHOW_MEM_INFO = false;
 
-// Run `fn` synchronously on a task pinned to `core` and wait for it.
+// Quiet boot log. The console is UART0 at 115200 baud and a log write
+// busy-waits on the UART FIFO: ~10 ms per Brookesia line
+// ("I (t) tag: [file:line](func): ..."), in whichever task logs, often with
+// the LVGL lock held. true: warnings, errors and TIMING lines only while
+// app_main runs, then back to CONFIG_LOG_DEFAULT_LEVEL. false: full boot log.
+constexpr bool BOOT_QUIET_LOG = true;
+
+// Scope guard: also restores the level when app_main exits early on an error.
+struct BootLogQuiet {
+	BootLogQuiet()
+	{
+		if constexpr (BOOT_QUIET_LOG) {
+			esp_log_level_set("*", ESP_LOG_WARN);   // "*" clears per-tag levels: set it first
+			esp_log_level_set("TIMING", ESP_LOG_INFO);
+		}
+	}
+	~BootLogQuiet()
+	{
+		if constexpr (BOOT_QUIET_LOG) {
+			esp_log_level_set("*", (esp_log_level_t)CONFIG_LOG_DEFAULT_LEVEL);
+		}
+	}
+};
+
+// Boot work on a task pinned to a core.
 //
 // Peripheral drivers allocate their interrupt on the core that calls the
 // init (spi_bus / i2c_new_master_bus with the default AUTO affinity). app_main
@@ -39,28 +65,80 @@ constexpr bool EXAMPLE_SHOW_MEM_INFO = false;
 // fire on the radio core and wake the LVGL task on the other one. Core 0 keeps
 // BT controller, NimBLE host, Wi-Fi/ESP-NOW and lwIP; core 1 keeps LVGL,
 // display and touch.
+//
+// core_start() returns at once, so independent init steps overlap;
+// core_join() waits for one. run_on_core() = start + join.
+struct CoreJob {
+	std::function<void()> fn;
+	SemaphoreHandle_t     done = nullptr;
+};
+
+static void core_job_task(void *p)
+{
+	auto *job = static_cast<CoreJob *>(p);
+	job->fn();
+	xSemaphoreGive(job->done);
+	vTaskDelete(nullptr);
+}
+
+// nullptr (and `fn` not run) if the task could not be created.
+static CoreJob *core_start(BaseType_t core, const char *name, std::function<void()> fn)
+{
+	auto *job = new (std::nothrow) CoreJob{ std::move(fn) };
+	ESP_UTILS_CHECK_NULL_RETURN(job, nullptr, "Create job '%s' failed", name);
+	job->done = xSemaphoreCreateBinary();
+	if (job->done != nullptr &&
+	    xTaskCreatePinnedToCore(core_job_task, name, 8 * 1024, job, 5, nullptr, core) == pdPASS) {
+		return job;
+	}
+	if (job->done != nullptr) {
+		vSemaphoreDelete(job->done);
+	}
+	delete job;
+	ESP_UTILS_LOGE("Create task '%s' failed", name);
+	return nullptr;
+}
+
+static void core_join(CoreJob *job)
+{
+	if (job == nullptr) {
+		return;
+	}
+	xSemaphoreTake(job->done, portMAX_DELAY);
+	vSemaphoreDelete(job->done);
+	delete job;
+}
+
 static void run_on_core(BaseType_t core, std::function<void()> fn)
 {
-	struct Job { std::function<void()> fn; SemaphoreHandle_t done; };
-	Job job{ std::move(fn), xSemaphoreCreateBinary() };
-	ESP_UTILS_CHECK_NULL_EXIT(job.done, "Create semaphore failed");
-	BaseType_t ok = xTaskCreatePinnedToCore(
-		[](void *p) {
-			auto *j = static_cast<Job *>(p);
-			j->fn();
-			xSemaphoreGive(j->done);
-			vTaskDelete(nullptr);
-		},
-		"core_init", 8 * 1024, &job, 5, nullptr, core);
-	ESP_UTILS_CHECK_FALSE_EXIT(ok == pdPASS, "Create core init task failed");
-	xSemaphoreTake(job.done, portMAX_DELAY);
-	vSemaphoreDelete(job.done);
+	core_join(core_start(core, "core_init", std::move(fn)));
+}
+
+// Rollback (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE): a new image boots as
+// PENDING_VERIFY and must confirm itself, else the bootloader returns to the
+// previous one on the next reset. No-op otherwise (state not PENDING_VERIFY).
+static void confirm_running_firmware()
+{
+	const esp_partition_t *running = esp_ota_get_running_partition();
+	esp_ota_img_states_t state;
+	if (running == nullptr || esp_ota_get_state_partition(running, &state) != ESP_OK ||
+	    state != ESP_OTA_IMG_PENDING_VERIFY) {
+		return;
+	}
+	const esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+	if (err == ESP_OK) {
+		ESP_LOGW("OTA", "New firmware %s in %s confirmed: rollback cancelled",
+		         esp_brookesia::apps::Settings::getVersionText(), running->label);
+	} else {
+		ESP_LOGE("OTA", "Firmware confirmation failed (%s): next reset rolls back", esp_err_to_name(err));
+	}
 }
 
 extern "C" void app_main(void) {
 	
 	
 	ESP_LOGI("TIMING","t_app_main=%lld us", esp_timer_get_time());
+	BootLogQuiet boot_log_quiet;   // see BOOT_QUIET_LOG
 
 
 	ESP_UTILS_LOGI("Display ESP-Brookesia phone demo");
@@ -70,6 +148,9 @@ extern "C" void app_main(void) {
 	// I2C bus (touch, PMU, IMU, RTC): interrupt on the UI core.
 	run_on_core(1, []() { bsp_i2c_init(); });
 	esp_brookesia::apps::Podometer::handleUlpWakeAndSleep();
+	// Smart Shutdown timer wake from ClockApp's own deep sleep: power off or
+	// back to sleep, no UI. Podometer's sleeps are handled just above.
+	esp_brookesia::apps::ClockApp::handleSmartShutdownWake();
 	{
 		esp_pm_config_t pm_cfg = {
 			.max_freq_mhz				= 240,
@@ -86,54 +167,35 @@ extern "C" void app_main(void) {
 
 	esp_brookesia::apps::ClockApp::powerUpAfterUlpSleep();
 
-	bsp_display_cfg_t cfg = {
-		.lvgl_port_cfg = {                                 
-			.task_priority		= 2,         
-			.task_stack			= 16 * 1024, 
-			.task_affinity		= 1,        
-			.task_max_sleep_ms 	= 5,       
-			.timer_period_ms	= 1,         
-		}
+	const lvgl_port_cfg_t port_cfg = {
+		.task_priority		= 1,
+		.task_stack			= 16 * 1024,
+		.task_affinity		= 1,
+		.task_max_sleep_ms 	= 5,
+		.timer_period_ms	= 1,
 	};
-	// Display + touch brought up from core 1 so the LCD SPI (QSPI DMA-done) and
-	// touch interrupts are allocated there, next to the LVGL task.
+	// Two independent boot steps, started together:
+	//  - core 1: display + touch (screen_start), so the LCD SPI (QSPI DMA-done)
+	//    and touch interrupts are allocated there, next to the LVGL task.
+	//    ~80 ms of fixed panel/touch reset delays. Driver and draw buffer
+	//    height: defines at the top of components/Screen/screen.c.
+	//  - core 0: settings load (Settings::ensureLoaded): flash copy in NVS, a
+	//    few ms. It starts the SD card mount + settings sync on its own task
+	//    ("settings_sd", TIMING t_sd), which nothing here waits for: a card
+	//    that had lost power takes ~2 s to answer. Joined before the app list,
+	//    the first thing that needs the settings.
+	// Both after powerUpAfterUlpSleep(): the rails must be up first.
 	lv_display_t *disp = nullptr;
-	run_on_core(1, [&]() { disp = bsp_display_start_with_config(&cfg); });
-	ESP_UTILS_CHECK_NULL_EXIT(disp, "Start display failed");
+	CoreJob *screen_job = core_start(1, "screen_init", [&]() { disp = screen_start(&port_cfg); });
+	CoreJob *settings_job = core_start(0, "settings_load", []() {
+		esp_brookesia::apps::Settings::ensureLoaded();
+		ESP_LOGI("TIMING","t_settings=%lld us", esp_timer_get_time());
+	});
 
-	// Move LVGL onto internal, DMA-capable draw buffers.
-	//
-	// The BSP hard-codes one 410x50 px draw buffer allocated with plain malloc,
-	// which lands in PSRAM. The SPI master does not treat PSRAM as DMA-capable
-	// (esp_ptr_dma_capable() = internal SRAM only), so for EVERY flush it did
-	// heap_caps_aligned_alloc(<stripe bytes>, MALLOC_CAP_DMA) + memcpy, up to
-	// 41 kB of contiguous internal RAM per stripe, freed again in the DMA-done
-	// ISR. As soon as BLE (or anything else) fragments the internal heap that
-	// allocation fails with ESP_ERR_NO_MEM, esp_lcd logs
-	//   panel_io_spi_tx_color(395): spi transmit (queue) color failed
-	// once per stripe and the frame is torn.
-	//
-	// Two 410x20 px internal buffers (16.4 kB each, allocated once at boot) are
-	// handed to the DMA directly. Double buffering lets LVGL render stripe N+1
-	// while stripe N is on the wire. The BSP's PSRAM buffer is simply unused.
-	{
-		constexpr int    DRAW_LINES = 20;
-		const size_t     draw_bytes = (size_t)BSP_LCD_H_RES * DRAW_LINES * sizeof(uint16_t); // RGB565
-		const uint32_t   caps       = MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-		void *draw1 = heap_caps_aligned_alloc(64, draw_bytes, caps);
-		void *draw2 = heap_caps_aligned_alloc(64, draw_bytes, caps);
-		if (draw1 != nullptr && draw2 != nullptr) {
-			bsp_display_lock(0);
-			lv_display_set_buffers(disp, draw1, draw2, draw_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
-			bsp_display_unlock();
-			ESP_UTILS_LOGI("LVGL draw buffers: 2 x %u B internal DMA (%d lines)", (unsigned)draw_bytes, DRAW_LINES);
-		} else {
-			ESP_UTILS_LOGW("Internal DMA draw buffers unavailable, keeping BSP PSRAM buffer");
-			heap_caps_free(draw1);
-			heap_caps_free(draw2);
-		}
-	}
-	
+	core_join(screen_job);
+	ESP_UTILS_CHECK_NULL_EXIT(disp, "Start display failed");
+	ESP_UTILS_LOGI("Screen driver: %s", screen_driver_name());
+
 	ESP_LOGI("TIMING","t_display=%lld us", esp_timer_get_time());
 
 	esp_brookesia::apps::Podometer::startBackgroundService();
@@ -181,6 +243,11 @@ extern "C" void app_main(void) {
 		// Was phone->initAppFromRegistry(), which creates every registered app.
 		// Settings > Apps: an app in settings.apps.unloaded is neither created
 		// nor installed (no icon, no init()). Clock and Settings always are.
+		// Settings were loaded on core 0 during the display + phone bring-up
+		// (flash copy; the SD card is still being handled in the background).
+		// ensureLoaded() then returns at once; it loads here only if that task
+		// could not be created.
+		core_join(settings_job);
 		esp_brookesia::apps::Settings::ensureLoaded();
 		std::vector<systems::base::Manager::RegistryAppInfo> inited_apps;
 		for (const auto &name : systems::base::App::Registry::listRegisteredNames()) {
@@ -248,6 +315,12 @@ extern "C" void app_main(void) {
 	}
 
 	ESP_LOGI("TIMING","t_done=%lld us", esp_timer_get_time());
+
+	// First boot after an OTA install (bootloader rollback on): display up,
+	// apps installed = good enough, keep this firmware. Without this the next
+	// reset or deep-sleep wake goes back to the previous one. Main task: its
+	// stack is in internal RAM (otadata flash write). Outside the LVGL lock.
+	confirm_running_firmware();
 
 	if constexpr (EXAMPLE_SHOW_MEM_INFO) {
 		esp_utils::thread_config_guard thread_config(

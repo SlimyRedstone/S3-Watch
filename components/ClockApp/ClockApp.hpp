@@ -57,6 +57,14 @@ public:
     // Active LOW (pulled up). RTC-capable -> works for deep sleep wake.
     static constexpr gpio_num_t BTN_WAKE_GPIO = GPIO_NUM_0;
 
+    // User button held this long, or double-clicked, = quick flashlight
+    // (full-white screen, 100 % brightness, no sleep). Next press turns it off.
+    // Shorter = click, handled on release.
+    static constexpr int64_t FLASHLIGHT_LONG_PRESS_US = 1250 * 1000; // 1.25 s
+    // Max time from a click's release to the second press of a double click.
+    // A single click waits this long before it runs.
+    static constexpr int64_t DOUBLE_CLICK_GAP_US      = 350 * 1000;  // 0.35 s
+
     // Touch controller interrupt line. BSP_LCD_TOUCH_INT on Waveshare AMOLED 2.06.
     // Active LOW. Not RTC-capable on S3 -> works only for light sleep wake.
     static constexpr gpio_num_t TOUCH_INT_GPIO = GPIO_NUM_38;
@@ -142,6 +150,33 @@ public:
     // cold boot.
     static void powerUpAfterUlpSleep();
 
+    // ---- Smart Shutdown (Settings > Display, settings.display.smart_shutdown) ----
+    // Power-off through the AXP2101 after smart_shutdown hours without user
+    // activity (0 = off). Counted across deep sleeps: the deadline is kept in
+    // RTC memory as RTC-timer time (esp_rtc_get_time_us(), keeps running in
+    // deep sleep), and every deep sleep arms a timer wake for it. On that wake,
+    // on battery, the PMU cuts every rail; the power key turns the watch back
+    // on. Only a boot to the UI counts as activity, not ULP step batches.
+    enum Sleeper : uint8_t {
+        SLEEPER_NONE   = 0,
+        SLEEPER_BUTTON = 1,   // ClockApp's own deep sleep (GPIO0 wake)
+        SLEEPER_ULP    = 2,   // Podometer's deep sleep (ULP + GPIO0 wake)
+    };
+    // Enable the timer wake for the deadline (no-op when off). Call after
+    // esp_sleep_disable_wakeup_source(ALL), before esp_deep_sleep_start().
+    // who = the path that puts the watch back to sleep on that wake.
+    static void smartShutdownArm(Sleeper who);
+    // true = timer wake armed by smartShutdownArm(who).
+    static bool wokeFromSmartShutdownTimer(Sleeper who);
+    // Deadline passed and no USB power: PMU power-off, does not return.
+    // Returns when not due, on USB power, or PMU unreachable; the next
+    // smartShutdownArm() then checks again in 1 h.
+    static void smartShutdownIfDue();
+    // app_main, after bsp_i2c_init() and Podometer::handleUlpWakeAndSleep().
+    // Timer wake from ClockApp's own deep sleep: power off, or back to sleep;
+    // does not return. Any other boot: clears the deadline, returns false.
+    static bool handleSmartShutdownWake();
+
 protected:
     ClockApp(bool use_status_bar, bool use_navigation_bar);
 
@@ -171,6 +206,15 @@ private:
     void wakeFromAnySource();
     void toggleAod();
     void configureButton();
+
+    // Quick flashlight: white overlay on lv_layer_top() (above every app's
+    // screen, absorbs touches), panel at 100 %. Blocks AOD dim, light/deep
+    // sleep and power-key sleep while on. Off = overlay deleted; the delete
+    // event restores the user's brightness and restarts the idle counter,
+    // whoever deletes it.
+    void flashlightOn();
+    void flashlightOff();
+    static void onFlashlightDeleted(lv_event_t *e);
     bool isForeground() const;
     bool isLauncherVisible() const;
     void bringToForeground();
@@ -198,6 +242,14 @@ private:
     static DeepSleepHandler _deep_sleep_handler;
     static bool ensurePmuStatic();
 
+    // Smart Shutdown deadline = last user activity (now - idle_ms) + the
+    // setting; cleared when the setting is off. On the way into deep sleep.
+    static void smartShutdownBegin(uint32_t idle_ms);
+    // ESP32-S3 deep sleep: GPIO0 (ext1) wake + Smart Shutdown timer. Does not return.
+    static void deepSleepOnButton();
+    // AXP2101 power-off. Returns false when the power is still on 2 s later.
+    static bool pmuPowerOff();
+
     // UI
     lv_obj_t   *_screen     = nullptr;
     lv_obj_t   *_lbl_time   = nullptr;
@@ -224,6 +276,16 @@ private:
     int  _btn_last_level   = 1;          // pulled up
     int  _btn_stable_cnt   = 0;
     int  _btn_prev_stable  = 1;
+
+    // Button press tracking (click vs long press)
+    int64_t _btn_down_us   = 0;          // debounced press start; 0 = no press tracked
+    bool    _btn_long_ok   = false;      // holding on may still turn the flashlight on
+    bool    _btn_short_ok  = false;      // release may still count as a click
+    int64_t _btn_click_up_us = 0;        // release time of a click waiting for a second press; 0 = none
+
+    // Quick flashlight
+    lv_obj_t     *_flashlight    = nullptr;   // overlay on lv_layer_top(), LVGL task only
+    volatile bool _flashlight_on = false;     // read by the sleep monitor task
 
     // Touch press edge detection
     bool _touch_was_pressed = false;

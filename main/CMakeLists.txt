@@ -27,7 +27,9 @@ idf_component_register(
         driver
         esp_netif
         esp_pm
+        app_update      # esp_ota_mark_app_valid_cancel_rollback() (rollback)
         brookesia_core
+        Screen
         ClockApp
         Settings
         BLEMouse

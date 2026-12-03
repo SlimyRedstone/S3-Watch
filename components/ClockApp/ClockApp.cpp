@@ -14,9 +14,16 @@
  *   FG = ClockApp is the active foreground app. BG = paused (other app or launcher).
  *
  *     EVENT          FG+ACTIVE        FG+DIMMED        BG+launcher       BG+other app
- *     button press   toggle->DIMMED   wake->ACTIVE     re-foreground     re-foreground
+ *     button click   toggle->DIMMED   wake->ACTIVE     re-foreground     re-foreground
  *     touch press    nothing          wake->ACTIVE     re-foreground     ignored (other
  *                                                                         app handles it)
+ *
+ *   Button click = released within FLASHLIGHT_LONG_PRESS_US; runs once no
+ *   second press came within DOUBLE_CLICK_GAP_US of the release.
+ *   Button held FLASHLIGHT_LONG_PRESS_US, or double click = quick flashlight, in
+ *   any state / app: full-white overlay on lv_layer_top(), 100 % brightness, no
+ *   dim / sleep. While it is on, the next button press only turns it off;
+ *   touches are ignored.
  *
  * Idle detection:
  *   - lv_disp_get_inactive_time(NULL) >= AOD_IDLE_MS -> enterDimmed().
@@ -29,8 +36,10 @@
 #include <cstring>
 #include <sys/time.h>
 #include "bsp/esp-bsp.h"
+#include "screen.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
+#include "esp_rtc_time.h"
 #include "driver/rtc_io.h"
 #include "driver/i2c_master.h"
 #include "freertos/FreeRTOS.h"
@@ -240,6 +249,10 @@ bool ClockApp::close()
     // the user is in the launcher / another app so the watch still sleeps
     // after inactivity. The task is killed only at deinit (uninstall).
 
+    // The overlay lives on lv_layer_top(), not on this app's screen: nothing
+    // else removes it, and the button poll that turns it off stops with the app.
+    flashlightOff();
+
     // Tear down PMU monitoring.
     deinitBatteryMonitor();
 
@@ -306,6 +319,56 @@ void ClockApp::toggleAod()
     } else {
         wakeFromAnySource();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Quick flashlight (user button long press)
+// ---------------------------------------------------------------------------
+
+void ClockApp::flashlightOn()
+{
+    if (_flashlight != nullptr) {
+        return;
+    }
+    ESP_UTILS_LOGI("Flashlight on");
+
+    // lv_layer_top(): drawn above every screen, so it covers whatever app is
+    // shown. Clickable, so touches land on it instead of the app underneath.
+    _flashlight = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(_flashlight);
+    lv_obj_set_size(_flashlight, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(_flashlight, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(_flashlight, LV_OPA_COVER, 0);
+    lv_obj_add_flag(_flashlight, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(_flashlight, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(_flashlight, &ClockApp::onFlashlightDeleted, LV_EVENT_DELETE, this);
+
+    _flashlight_on = true;               // sleep monitor, AOD dim, power-key sleep stand down
+    wakeFromAnySource();                 // DIMMED -> ACTIVE (1 s tick), idle counter reset
+    Settings::setPanelBrightness(100);
+}
+
+void ClockApp::flashlightOff()
+{
+    if (_flashlight == nullptr) {
+        return;
+    }
+    ESP_UTILS_LOGI("Flashlight off");
+    lv_obj_delete(_flashlight);          // onFlashlightDeleted() does the rest
+}
+
+void ClockApp::onFlashlightDeleted(lv_event_t *e)
+{
+    auto *self = static_cast<ClockApp *>(lv_event_get_user_data(e));
+    if (self == nullptr) {
+        return;
+    }
+    self->_flashlight    = nullptr;
+    self->_flashlight_on = false;
+    // The flashlight time counted as idle time: without a restart the watch
+    // would dim / sleep right away.
+    lv_disp_trig_activity(NULL);
+    setBacklight(true);                  // back to the user's brightness
 }
 
 // ---------------------------------------------------------------------------
@@ -437,10 +500,10 @@ void ClockApp::setBacklight(bool on)
     // The sleep monitor runs on its own task, so every one of its backlight
     // calls was racing the flush. lvgl_port's mutex is recursive, so taking it
     // here is also safe from the LVGL task itself.
-    // Callable before bsp_display_start_with_config(), e.g. from the early
-    // ULP-wake path that never brings the display up at all. In that state
-    // lvgl_port_lock() would trip its own assert, while the BSP brightness
-    // call below is a safe no-op because it checks panel_handle itself.
+    // Callable before screen_start(), e.g. from the early ULP-wake path that
+    // never brings the display up at all. In that state lvgl_port_lock() would
+    // trip its own assert, while the screen_*() calls below return
+    // ESP_ERR_INVALID_STATE and do nothing.
     const bool lvgl_up = (lv_display_get_default() != nullptr);
 
     bool locked = false;
@@ -451,11 +514,14 @@ void ClockApp::setBacklight(bool on)
         }
     }
 
+    // Quick flashlight on: full brightness, and nothing turns the panel off
+    // (e.g. the sleep monitor's wake path restoring "on" while it is lit).
+    const bool flashlight = (_instance != nullptr && _instance->_flashlight_on);
     if (on) {
         // The user's brightness (Settings > Display), not the BSP's fixed 100 %.
-        bsp_display_brightness_set(Settings::cfg.display.brightness);
-    } else {
-        bsp_display_backlight_off();
+        screen_set_brightness(flashlight ? 100 : Settings::cfg.display.brightness);
+    } else if (!flashlight) {
+        screen_backlight_off();
     }
 
     if (locked) {
@@ -540,8 +606,9 @@ void ClockApp::displayEnterSleep()
 {
     // Same shared-handle rule as setBacklight(): these are panel commands on
     // the QSPI handle the LVGL flush also uses, so they must be serialised
-    // against it. Callable before the display exists -- the BSP no-ops on a
-    // null handle, and lvgl_port_lock() would assert, so skip the lock then.
+    // against it. Callable before the display exists -- screen_enter_sleep()
+    // no-ops before screen_start(), and lvgl_port_lock() would assert, so skip
+    // the lock then.
     const bool lvgl_up = (lv_display_get_default() != nullptr);
 
     bool locked = false;
@@ -552,7 +619,7 @@ void ClockApp::displayEnterSleep()
         }
     }
 
-    bsp_display_enter_sleep();
+    screen_enter_sleep();
 
     if (locked) {
         bsp_display_unlock();
@@ -564,7 +631,7 @@ void ClockApp::powerDownForUlpSleep(uint32_t drop_mask)
     // Panel off for real, not just a black picture: DISPOFF + SLPIN. Brightness
     // 0 alone leaves the SH8601 driving the matrix and its analogue front end,
     // which is a large slice of the standby current. Nothing has to undo it --
-    // waking is a full reboot and bsp_display_new() hardware-resets the panel.
+    // waking is a full reboot and screen_start() hardware-resets the panel.
     displayEnterSleep();
 
 #ifdef BSP_POWER_AMP_IO
@@ -633,6 +700,13 @@ void ClockApp::enterDeepSleep()
     // power off are a reboot, the next boot measures what they used.
     Settings::batteryCommit();
 
+    // Smart Shutdown deadline, counted from the last user activity: from the
+    // light-sleep timeout that was the deep-sleep delay ago; from the power
+    // key, now.
+    smartShutdownBegin(_state == State::LIGHT_SLEEP
+                           ? (uint32_t)Settings::cfg.display.deep_sleep_delay_s * 1000U
+                           : 0U);
+
     // If something needs the RTC domain to stay alive across sleep (the
     // Podometer needs its ULP to keep counting), it owns the sleep. The PMU
     // shutdown below would cut the rail the ULP runs on.
@@ -649,8 +723,23 @@ void ClockApp::enterDeepSleep()
     // PMU which re-powers the chip = fresh boot.
 
 
+    // With "User button wake-up" on, keep the rails up and let GPIO0 (ext1)
+    // reboot the watch. A PMU shutdown cuts the ESP32's own rail, so only the
+    // power key could wake it.
+    if (s_pmu_inited && !Settings::cfg.display.user_button_wake_up) {
+        ESP_UTILS_LOGI("PMU shutdown -> PEKEY press will reboot the watch");
+        pmuPowerOff();
+        // Still powered: the shutdown write failed. Sleep instead.
+    }
+
     // Fallback: PMU not initialised. Use ESP deep sleep + BOOT button wake.
     // prepareDeepSleepPower();
+    ESP_UTILS_LOGI("ESP deep sleep -> user button (GPIO0) will reboot the watch");
+    deepSleepOnButton();
+}
+
+void ClockApp::deepSleepOnButton()
+{
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
     rtc_gpio_deinit(BTN_WAKE_GPIO);
     rtc_gpio_init(BTN_WAKE_GPIO);
@@ -661,22 +750,103 @@ void ClockApp::enterDeepSleep()
     rtc_gpio_hold_en(BTN_WAKE_GPIO);
     uint64_t io_mask = 1ULL << BTN_WAKE_GPIO;
     esp_sleep_enable_ext1_wakeup(io_mask, ESP_EXT1_WAKEUP_ANY_LOW);
+    smartShutdownArm(SLEEPER_BUTTON);
     gpio_deep_sleep_hold_en();
-
-    // With "User button wake-up" on, keep the rails up and let GPIO0 (ext1,
-    // configured above) reboot the watch. A PMU shutdown cuts the ESP32's
-    // own rail, so only the power key could wake it.
-    if (s_pmu_inited && !Settings::cfg.display.user_button_wake_up) {
-        ESP_UTILS_LOGI("PMU shutdown -> PEKEY press will reboot the watch");
-        s_pmu.setPowerKeyPressOnTime(XPOWERS_POWERON_128MS);
-        s_pmu.setPowerKeyPressOffTime(XPOWERS_POWEROFF_4S);
-        s_pmu.clearIrqStatus();
-        s_pmu.shutdown();
-        // Power dies almost immediately. Spin so we don't return.
-        for (;;) { vTaskDelay(pdMS_TO_TICKS(100)); }
-    }
-    ESP_UTILS_LOGI("ESP deep sleep -> user button (GPIO0) will reboot the watch");
     esp_deep_sleep_start();
+}
+
+bool ClockApp::pmuPowerOff()
+{
+    if (!ensurePmuStatic()) {
+        ESP_UTILS_LOGE("PMU unreachable, cannot power off");
+        return false;
+    }
+    s_pmu.setPowerKeyPressOnTime(XPOWERS_POWERON_128MS);
+    s_pmu.setPowerKeyPressOffTime(XPOWERS_POWEROFF_4S);
+    s_pmu.clearIrqStatus();
+    s_pmu.shutdown();
+    // Power dies within a few ms. Still running 2 s later = the write did not take.
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    ESP_UTILS_LOGE("PMU shutdown did not cut the power");
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Smart Shutdown. RTC memory: survives deep sleep, re-initialised by the
+// bootloader on any other reset, so a fresh boot starts with no deadline.
+// Times are esp_rtc_get_time_us(): the RTC timer keeps counting in deep sleep
+// (esp_timer does not).
+// ---------------------------------------------------------------------------
+RTC_DATA_ATTR static uint64_t s_ss_deadline_us = 0;   // 0 = off
+RTC_DATA_ATTR static uint8_t  s_ss_sleeper     = ClockApp::SLEEPER_NONE;
+// RTC slow clock drift: a timer wake up to 1 min early still counts as due.
+static constexpr uint64_t SS_SLACK_US = 60ULL * 1000 * 1000;
+// Past the deadline but on USB power / PMU unreachable: check again in 1 h.
+static constexpr uint64_t SS_RETRY_US = 3600ULL * 1000 * 1000;
+
+void ClockApp::smartShutdownBegin(uint32_t idle_ms)
+{
+    const int h = Settings::cfg.display.smart_shutdown_h;
+    if (h <= 0) {
+        s_ss_deadline_us = 0;
+        return;
+    }
+    const uint64_t limit_us = (uint64_t)h * 3600ULL * 1000000ULL;
+    uint64_t idle_us = (uint64_t)idle_ms * 1000ULL;
+    if (idle_us > limit_us) idle_us = limit_us;
+    s_ss_deadline_us = esp_rtc_get_time_us() + (limit_us - idle_us);
+    ESP_UTILS_LOGI("Smart Shutdown: power off in %llu min without use",
+                   (unsigned long long)((limit_us - idle_us) / 60000000ULL));
+}
+
+void ClockApp::smartShutdownArm(Sleeper who)
+{
+    s_ss_sleeper = (uint8_t)who;
+    if (s_ss_deadline_us == 0) return;
+    const uint64_t now = esp_rtc_get_time_us();
+    const uint64_t wait_us = (s_ss_deadline_us > now + SS_SLACK_US)
+                                 ? (s_ss_deadline_us - now)
+                                 : SS_RETRY_US;
+    esp_sleep_enable_timer_wakeup(wait_us);
+    ESP_UTILS_LOGI("Smart Shutdown: timer wake in %llu min",
+                   (unsigned long long)(wait_us / 60000000ULL));
+}
+
+bool ClockApp::wokeFromSmartShutdownTimer(Sleeper who)
+{
+    return esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER &&
+           s_ss_deadline_us != 0 && s_ss_sleeper == (uint8_t)who;
+}
+
+void ClockApp::smartShutdownIfDue()
+{
+    if (s_ss_deadline_us == 0) return;
+    if (esp_rtc_get_time_us() + SS_SLACK_US < s_ss_deadline_us) return;   // not yet
+
+    if (!ensurePmuStatic()) {
+        ESP_UTILS_LOGE("Smart Shutdown: PMU unreachable, retry in 1 h");
+        return;
+    }
+    if (s_pmu.isVbusIn()) {
+        ESP_UTILS_LOGI("Smart Shutdown: on USB power, retry in 1 h");
+        return;
+    }
+    ESP_UTILS_LOGW("Smart Shutdown: no use since the deadline -> PMU power off");
+    pmuPowerOff();   // returns only if the power is still on
+}
+
+bool ClockApp::handleSmartShutdownWake()
+{
+    // Button held at the timer wake = the user wants the UI.
+    if (!wokeFromSmartShutdownTimer(SLEEPER_BUTTON) || gpio_get_level(BTN_WAKE_GPIO) == 0) {
+        // Boot to the UI = user activity (or a cold boot). The next deep
+        // sleep sets a fresh deadline.
+        s_ss_deadline_us = 0;
+        return false;
+    }
+    smartShutdownIfDue();    // does not return when it powers off
+    deepSleepOnButton();     // not due / on USB: back to sleep, timer re-armed
+    return true;             // not reached
 }
 
 // ---------------------------------------------------------------------------
@@ -773,6 +943,12 @@ void ClockApp::onWakeFromLightSleepAsync(void *p)
     self->_btn_last_level  = gpio_get_level(BTN_WAKE_GPIO);
     self->_btn_prev_stable = self->_btn_last_level;
     self->_btn_stable_cnt  = 0;
+    // A button still held from the wake press: its release is not a click,
+    // but holding it on still reaches the flashlight.
+    self->_btn_down_us     = (self->_btn_last_level == 0) ? esp_timer_get_time() : 0;
+    self->_btn_long_ok     = (self->_btn_down_us != 0);
+    self->_btn_short_ok    = false;
+    self->_btn_click_up_us = 0;
 
     auto *ctx = self->getSystemContext();
     if (ctx != nullptr) {
@@ -824,10 +1000,12 @@ void ClockApp::sleepMonitorTask(void *arg)
             continue;   // LVGL busy; check again next tick
         }
 
-        // Honour any active wake-lock (e.g. Flashlight in foreground), an app
-        // using Wi-Fi, and a firmware check / download / install: deep sleep
-        // would cut the transfer or the flash write.
-        if (Settings::sleep_locked || Settings::wifiInUse() || Settings::isFirmwareBusy()) continue;
+        // Honour any active wake-lock (e.g. Flashlight in foreground, the
+        // Clock's own quick flashlight), an app using Wi-Fi, and a firmware
+        // check / download / install: deep sleep would cut the transfer or
+        // the flash write.
+        if (Settings::sleep_locked || self->_flashlight_on || Settings::wifiInUse() ||
+            Settings::isFirmwareBusy()) continue;
 
         // Settings > Display (persisted on SD as /sdcard/.settings.json).
         const auto &d = Settings::cfg.display;
@@ -868,7 +1046,7 @@ void ClockApp::onTickTimer(lv_timer_t *t)
 
     if (self->_state == State::ACTIVE) {
         uint32_t idle = lv_disp_get_inactive_time(NULL);
-        if (idle >= AOD_IDLE_MS && !Settings::sleep_locked) {
+        if (idle >= AOD_IDLE_MS && !Settings::sleep_locked && !self->_flashlight_on) {
             self->enterDimmed();
         }
     }
@@ -892,8 +1070,47 @@ void ClockApp::onWakeTimer(lv_timer_t *t)
         self->_btn_last_level = level;
     }
     int stable_level = (self->_btn_stable_cnt >= 2) ? self->_btn_last_level : self->_btn_prev_stable;
-    bool button_press = (self->_btn_prev_stable == 1 && stable_level == 0);
+    const bool button_down = (self->_btn_prev_stable == 1 && stable_level == 0);
+    const bool button_up   = (self->_btn_prev_stable == 0 && stable_level == 1);
     self->_btn_prev_stable = stable_level;
+
+    // Click = released within FLASHLIGHT_LONG_PRESS_US. It waits
+    // DOUBLE_CLICK_GAP_US after the release: a second press in that time is a
+    // double click = flashlight on (at the second press), otherwise the single
+    // click runs. Held FLASHLIGHT_LONG_PRESS_US = flashlight on, without waiting
+    // for the release. While the flashlight is on, a press only turns it off
+    // (no click on its release).
+    bool button_click = false;
+    const int64_t now_us = esp_timer_get_time();
+    if (self->_btn_click_up_us != 0 && now_us - self->_btn_click_up_us > DOUBLE_CLICK_GAP_US) {
+        self->_btn_click_up_us = 0;
+        button_click = true;                                  // no second press in time: single click
+    }
+    if (button_down) {
+        self->_btn_down_us  = now_us;
+        self->_btn_long_ok  = true;
+        self->_btn_short_ok = true;
+        if (self->_flashlight_on) {
+            self->flashlightOff();
+            self->_btn_long_ok  = false;
+            self->_btn_short_ok = false;
+        } else if (self->_btn_click_up_us != 0) {
+            self->flashlightOn();                             // double click (gap checked above)
+            self->_btn_long_ok  = false;
+            self->_btn_short_ok = false;
+        }
+        self->_btn_click_up_us = 0;
+    } else if (button_up) {
+        if (self->_btn_down_us != 0 && self->_btn_short_ok) {
+            self->_btn_click_up_us = now_us;                  // click: wait for a possible second press
+        }
+        self->_btn_down_us = 0;
+    } else if (stable_level == 0 && self->_btn_down_us != 0 && self->_btn_long_ok &&
+               now_us - self->_btn_down_us >= FLASHLIGHT_LONG_PRESS_US) {
+        self->_btn_long_ok  = false;
+        self->_btn_short_ok = false;
+        self->flashlightOn();
+    }
 
     // ---- 2. Touch indev poll (rising edge) ----
     bool touch_press = false;
@@ -907,6 +1124,9 @@ void ClockApp::onWakeTimer(lv_timer_t *t)
             }
             self->_touch_was_pressed = now_pressed;
         }
+    }
+    if (self->_flashlight_on) {
+        touch_press = false;   // the overlay takes the touches; no wake / re-foreground under it
     }
 
     // ---- 3. AXP2101 power key (PEKEY): software-timed long press ----
@@ -927,21 +1147,21 @@ void ClockApp::onWakeTimer(lv_timer_t *t)
         // 4 s power-off still works if the watch is stuck).
         if (self->_pkey_press_us != 0 &&
             (esp_timer_get_time() - self->_pkey_press_us) >= POWERKEY_LONG_PRESS_US && !Settings::sleep_locked &&
-            !Settings::isFirmwareBusy()) {
+            !self->_flashlight_on && !Settings::isFirmwareBusy()) {
             ESP_UTILS_LOGI("Power key long press -> deep sleep");
             self->_pkey_press_us = 0;
             self->enterDeepSleep();   // does not return
         }
     }
 
-    if (!button_press && !touch_press) {
+    if (!button_click && !touch_press) {
         return;
     }
 
     bool fg = self->isForeground();
 
-    if (button_press) {
-        ESP_UTILS_LOGI("Button press (fg=%d)", (int)fg);
+    if (button_click) {
+        ESP_UTILS_LOGI("Button click (fg=%d)", (int)fg);
         if (fg) {
             self->toggleAod();
         } else {
@@ -984,6 +1204,10 @@ void ClockApp::configureButton()
     gpio_config(&cfg);
     _btn_last_level  = gpio_get_level(BTN_WAKE_GPIO);
     _btn_prev_stable = _btn_last_level;
+    _btn_down_us     = 0;   // a button already held at start is neither a click nor a long press
+    _btn_long_ok     = false;
+    _btn_short_ok    = false;
+    _btn_click_up_us = 0;
 }
 
 bool ClockApp::isForeground() const

@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "cJSON.h"
+#include "esp_system.h"
 
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
@@ -252,5 +253,11 @@ extern "C" {
         set_application(name, lv_obj_has_state(box, LV_STATE_CHECKED));
         set_checked(box, get_application_status(name));
         Settings::saveLater();
+    }
+    void settings_reboot(lv_event_t *e) {
+        (void)e;
+        ESP_UTILS_LOGI("Reboot requested (Settings > Developer)");
+        Settings::save();   // a change still waiting for the saveLater() debounce would be lost
+        esp_restart();
     }
 }

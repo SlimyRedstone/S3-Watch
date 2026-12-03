@@ -30,6 +30,8 @@ tests/
 # Host-side utilities compiled on Windows
 *.exe
 
+*.eez-project-ui-state
+
 # ESP-IDF specific build outputs
 *.bin
 *.elf
@@ -93,3 +95,7 @@ Desktop.ini
 
 # Scratch notes and transcripts, not part of the project
 tests/
+
+# dev/release.py: local output folder + base URL
+dev/.release.local.json
+dev/release.py

@@ -1,0 +1,9 @@
+version: 0.1.0
+description: Screen driver switch (Waveshare BSP or own QSPI driver) for the ESP32-S3-Touch-AMOLED-2.06
+dependencies:
+  waveshare/esp32_s3_touch_amoled_2_06: "*"
+  espressif/esp_lvgl_port:
+    version: "~2.4.0"
+    public: true
+  # esp_lvgl_port only declares lvgl_port_add_touch() when esp_lcd_touch.h is visible.
+  espressif/esp_lcd_touch: "^1.2.0"

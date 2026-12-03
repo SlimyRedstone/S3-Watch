@@ -506,6 +506,21 @@ Log: `Init static rx buffer size: 2212`, `malloc buffer fail`, `Expected to init
 - Sleep life shows "> 12d04h" (lower bound) when fewer than 2 % were lost after 6 h of sleep.
 - `pmu_open()`: VBUS voltage ADC channel enabled.
 
+### Settings > Display: "Enable Full Refresh"
+- `get_full_refresh_value()` / `set_full_refresh_value(bool)` (prototypes in `settings_ui_bridge.h`), switch mapped
+  in `action_button_pressed`, saved as `settings.display.full_refresh` (default false), applied in `init()`.
+- `Settings::applyFullRefresh()`: on = an `LV_EVENT_INVALIDATE_AREA` display callback widens every invalidated area
+  to the whole screen, so each refresh redraws and flushes the full 410x502 frame; off = callback removed, changed
+  areas only. Still the two 20-line internal DMA buffers (25 stripes per frame).
+- Not `LV_DISPLAY_RENDER_MODE_FULL`: it needs a full-frame buffer (411 KB, PSRAM only), copied by the SPI driver
+  through internal DMA bounce buffers on every flush (the failure the main.cpp buffers avoid).
+- Cost: every change (a blinking cursor, the clock) renders and sends ~411 KB: lower FPS, more CPU and power.
+- Fix (freeze + "esp_lcd_panel_draw_bitmap: start position must be smaller than end position" loop, task watchdog
+  on taskLVGL): LVGL's `get_max_row()` sends the same `LV_EVENT_INVALIDATE_AREA` during rendering, with a probe area,
+  to round the strip height. Widened to the screen it never fit 20 lines: max_row 0, `refr_area()` looped on
+  y2 < y1 strips. The callback now leaves areas alone while `disp->rendering_in_progress` (real invalidations never
+  happen then). `lv_display_private.h` included unconditionally in `Settings.cpp`.
+
 ### Settings > Apps: apps loaded on boot (`SettingsApps.cpp`, new)
 - `settings.apps.unloaded[]`: names of registered apps not loaded at boot (`cfg.apps`, up to 16 x 31 bytes). Missing =
   all loaded. Unknown names are kept (logged), non-strings ignored.
@@ -526,6 +541,186 @@ Log: `Init static rx buffer size: 2212`, `malloc buffer fail`, `Expected to init
   Checkboxes start unchecked: `Settings::syncAppList()` sets them from cfg in `run()`.
 - Side effects: BLE Mouse unloaded = no Bluetooth handler (the switch stays off). Podometer unloaded: its background
   service is still started by `main.cpp` (steps still counted).
+
+### Screen driver switch (`components/Screen`, new)
+- One switch: `#define SCREEN_DRIVER` at the top of `components/Screen/screen.c` = `SCREEN_DRIVER_BSP` (Waveshare
+  BSP + esp_lvgl_port, default) or `SCREEN_DRIVER_CUSTOM` (`screen_custom.c`). Both drivers are always compiled in
+  and picked at boot (`screen_driver_t` table), all options are defines in `screen.c`: changing one recompiles
+  `screen.c` only. No Kconfig (a Kconfig change rewrites `sdkconfig.h` and rebuilds everything). Both drivers keep
+  esp_lvgl_port's LVGL task, tick and lock, so every `bsp_display_lock()` / `bsp_display_unlock()` call is unchanged.
+- API (`screen.h`): `screen_start(port_cfg)`, `screen_set_brightness()`, `screen_backlight_off()`,
+  `screen_enter_sleep()`, `screen_driver_name()`. Replaces `bsp_display_start_with_config()` + the draw-buffer block
+  in `main.cpp`, `bsp_display_brightness_set()` / `bsp_display_backlight_off()` / `bsp_display_enter_sleep()` in
+  `ClockApp.cpp` and `Settings.cpp` (the BSP ones do nothing with the custom driver).
+- `SCREEN_DRAW_LINES` (default 20): both drivers, two internal DMA buffers.
+- Custom driver:
+  - own SPI device: one queued transaction per command (opcode 0x02/0x32 + 24-bit address + data). esp_lcd sends
+    5 blocking polling transfers per stripe (CASET, RASET, RAMWR), each first draining the DMA queue;
+  - QSPI clock `SCREEN_QSPI_MHZ` (default 80, BSP 40). Back to 40 if the picture is noisy;
+  - `lv_display_set_flush_wait_cb()`: LVGL sleeps on a semaphore (given by the SPI DMA-done ISR) instead of spinning
+    on `disp->flushing`;
+  - `SCREEN_TE_SYNC` (default 0): waits for the TE pulse (`SCREEN_TE_GPIO` 13, schematic `LCD_TE`) before the first
+    stripe of each frame. Interrupt armed only while waiting. Turns itself off after 3 missed pulses;
+  - same panel init as the BSP (reset, MADCTL/COLMOD, `lcd_init_cmds`), same 2-pixel rounder, touch via
+    `bsp_touch_new()` + `lvgl_port_add_touch()`.
+- SIMD (`SCREEN_SIMD`, default = on with the custom driver, works with either): ESP32-S3 asm from esp_lvgl_port
+  2.4.4 (opaque fills in RGB565 / ARGB8888, opaque RGB565 image copies). esp_lvgl_port only builds it for LVGL 9.1;
+  for 9.2 only the C wrappers changed (`simd/screen_simd.c`). Exported names renamed (`screen_asm_*`) so a newer
+  esp_lvgl_port cannot clash. LVGL: `CONFIG_LV_DRAW_SW_ASM_CUSTOM=y`,
+  `CONFIG_LV_DRAW_SW_ASM_CUSTOM_INCLUDE="screen_simd.h"` (sdkconfig + sdkconfig.defaults, set once). The hooks are
+  always compiled into LVGL and return `LV_RESULT_INVALID` while SIMD is off (runtime flag set by `screen_start()`),
+  so LVGL runs its C code; toggling never recompiles LVGL.
+- New dependency for `Screen`: `espressif/esp_lcd_touch` (esp_lvgl_port hides its touch API without it).
+
+### Sonometer: FFT tab CPU ~99 % with tall bars (fix)
+- `fft_render()` boxed every changed pixel in one rectangle. Tall bass bars + short treble bars = a box from the tallest
+  moving top to the lowest one, full width: nearly the whole 384x252 plot redrawn 20 times/s (screen + tab backgrounds,
+  translucent chart background, band rectangles, RGB565A8 image read from PSRAM with per-pixel alpha).
+- Now one box per group of pixel columns (`FFT_GRAPH_DIRTY_CHUNKS` = 12, `Sonometer.hpp`), each with its own height
+  range; `fft_timer_cb()` invalidates each. Kept well under LVGL's 32 dirty areas per frame (`LV_INV_BUF_SIZE`; above it
+  the whole screen is redrawn), leaving room for the peak marks and peak labels.
+
+### Clock: quick flashlight (user button long press)
+- User button (GPIO0) held `FLASHLIGHT_LONG_PRESS_US` (1.25 s, `ClockApp.hpp`): full-white overlay on `lv_layer_top()`
+  (above every app's screen, clickable so touches stop there), panel at 100 %. Fires while still held. Works in any
+  app and from DIMMED; a button still held from a light-sleep wake also reaches it.
+- Next button press: overlay deleted. Its `LV_EVENT_DELETE` handler clears the flag, restarts LVGL's idle counter (the
+  flashlight time counted as idle) and restores the user's brightness, whoever deletes it (`close()` also does).
+- While on (`_flashlight_on`, own flag: `Settings::sleep_locked` is shared and cleared by other apps): no AOD dim, no
+  light / deep sleep, no power-key sleep; touches do not wake / re-foreground; `setBacklight(true)` gives 100 % and
+  `setBacklight(false)` does nothing.
+- Behaviour change: the button's click action (AOD toggle / re-foreground) now runs on release, not on press, so a
+  long press does not toggle AOD first.
+- Double click also turns it on, at the second press: second press within `DOUBLE_CLICK_GAP_US` (0.35 s) of the first
+  release. A single click therefore runs 0.35 s after its release. Debounce is 2 polls (~100 ms): a release shorter
+  than that is not seen.
+
+### Boot: screen start and settings load in parallel (`main.cpp`)
+- Before: `screen_start()` (core 1, ~80 ms of fixed panel / touch reset delays), then phone build, then
+  `Settings::ensureLoaded()` (SD mount + JSON + NVS), all one after the other.
+- Now: `core_start()` launches both at once after `powerUpAfterUlpSleep()`: screen on core 1 (`screen_init` task),
+  settings on core 0 (`settings_load` task). `app_main` joins the screen, builds the phone, then joins the settings
+  just before the app list (`isAppLoadedOnBoot()`). Saved: up to min(settings load, screen start + phone build).
+- `run_on_core()` = `core_start()` + `core_join()`; unchanged for the I2C init.
+- If the settings task cannot be created, `ensureLoaded()` after the join loads inline, as before.
+- No LVGL in the settings load; NVS init is lock-protected, so the Podometer task racing it is safe.
+- New log: `TIMING t_settings=` (end of settings load). Compare with `t_display` / `t_phone` / `t_apps`.
+
+### Boot: quiet log while `app_main` runs (`main.cpp`, `BOOT_QUIET_LOG`)
+- Console = UART0 at 115200 (`CONFIG_ESP_CONSOLE_UART_BAUDRATE`); `uart_tx_char()` busy-waits on the FIFO, ~11.5
+  bytes/ms. A Brookesia line (`[file:line](func): ...` prefix, 100-150 chars) costs ~9-13 ms in the logging task,
+  often with the LVGL lock held. 2 lines per installed app, plus Settings / BLE / Wi-Fi / Podometer lines.
+- `BOOT_QUIET_LOG = true`: `BootLogQuiet` guard at the top of `app_main` sets `*` to WARN, keeps `TIMING` at INFO,
+  restores `CONFIG_LOG_DEFAULT_LEVEL` when `app_main` returns (early error exits included). Applies to every task's
+  logs in that window. `false` = full boot log. Only `main.cpp` recompiles.
+- Not covered: bootloader and IDF startup logs before `app_main` (Kconfig levels, full rebuild).
+- User side: `CONFIG_ESP_CONSOLE_UART_BAUDRATE` 1000000 (higher rejected), `CONFIG_BOOTLOADER_LOG_LEVEL` lowered. At 1
+  Mbaud a line costs ~1-1.5 ms instead of ~10 ms.
+
+### Boot: Bluetooth stack started off the app-install path (`BLEMouse.cpp`)
+- Before: `BLEMouse::init()` called `ble_set_enabled(true)` inline: `nimble_port_init()` (controller + host) on
+  `app_main`, during `installAppFromRegistry()`, LVGL lock held.
+- Now: `init()` creates `ble_boot_task` (core 0 = radio core, as before; priority 1 = `app_main`'s, shares the core
+  instead of preempting the boot). It reads `cfg.bluetooth.enabled` under the lock, starts the stack, exits. Task not
+  created: starts inline, as before.
+- New `Settings::radioLock()` / `radioUnlock()` (binary semaphore, `SettingsWifi.cpp`): Wi-Fi `radio_start()` and every
+  Bluetooth start / stop, one at a time. Both stacks check internal RAM then allocate; run together, both checks pass
+  and the BT controller asserts on the shortfall. Also closes that race when the Settings app is installed before BLE
+  Mouse (registry order = registration order, not fixed).
+- `init()` takes the lock without waiting and hands it to the task: a Wi-Fi start queued by `Settings::init()` comes
+  after Bluetooth, as when it started inline. Lock busy: the task waits for it, not `app_main`.
+- Settings switch during the start: its handler waits for the lock (<= the start time), then applies on/off.
+- Side effect: `bluetooth_running` / advertising come up a little after the UI instead of before it.
+
+### Boot: settings from the flash copy, SD card synced in the background (`Settings.cpp`)
+- Cause of the 2.5 s cold boots: after a PMU power cut the SD card needs ~2 s before it answers (IDF polls ACMD41 every
+  10 ms, up to 3 s); `t_settings` was 2286 ms vs 202 ms after a software reset, and app install waited for it.
+- `ensureLoaded()`: loads the flash copy (NVS blob `settings/json`, a few ms; defaults if none), reads the sync hash,
+  starts `settings_sd` (core 0, prio 5, 6 KB, exits when done). The boot no longer waits for the card.
+- New NVS key `settings/sync_sha256` (32-byte blob, SHA-256; first version: `settings/sync_hash`, u32 FNV-1a, erased
+  at the next store): text the SD file and the flash copy both held at their last sync.
+  `save()` updates it whenever both end up with the same text. At boot only the SD file is hashed:
+  - SD hash == sync hash: card unchanged; `saveLocked()` brings it in line with cfg (missing keys, changes made on the
+    watch without the card or before the mount ended: those are no longer lost to a stale card);
+  - SD hash != sync hash: edited outside the watch. Flash copy = SD text, sync hash = SD hash, `esp_restart()` (cfg is
+    already in use by every app, and the next save would write the old values over the edit). One extra boot, only
+    after an outside edit; it does not loop (equal hashes after the restart; no restart if the NVS write fails);
+  - no sync hash yet (first boot with this firmware, or only the old FNV-1a key): the flash copy hash stands in (the old
+    firmware wrote the same text to both), so no restart;
+  - not JSON: renamed to `.settings.bad.json`, rewritten from cfg; missing: written from cfg;
+  - hash failed (mbedTLS error): file left as is, no restart; the next save from the watch rewrites it.
+- Hash: `text_hash()` = SHA-256 (`mbedtls_sha256()`, hardware SHA unit), `TextHash` 32 bytes, all zero = none / unknown.
+  Was FNV-1a 32-bit.
+- The flash copy is rewritten only when its hash changes (`s_flash_hash`), no NVS read-back per save.
+- `save()` vs the sync task: `s_store_mux`. Before the mount ends, `save()` writes flash only.
+- New `Settings::waitSdCard(timeout_ms = SD_WAIT_MS = 3500)`: waits for the mount to end. Sonometer `params_setup()`
+  uses it (opened within ~2 s of a cold power-on it waits, instead of taking defaults and later writing them over
+  `sonometer.json`); the firmware download check too (worker thread).
+- `isSdMounted()`: false while the mount is pending. SD status-bar icon: added by `Settings::init()` if the mount already
+  ended, else by the sync task when it does (both under the LVGL lock).
+- New log: `TIMING t_sd=... (mounted|no card)`. `t_settings` now = flash copy load.
+
+### Settings > Display: "Smart Shutdown"
+- `cfg.display.smart_shutdown_h` = `settings.display.smart_shutdown`, hours of total inactivity before power-off,
+  0 = off, default `SMART_SHUTDOWN_DEFAULT_H` (4), file values clamped to 0..`SMART_SHUTDOWN_MAX_H` (168). A
+  hand-written `true` / `false` is read as 4 / 0.
+- `get_smart_shutdown_value()` = hours > 0. `set_smart_shutdown_value(on)`: off -> 0; on -> the last hours used this
+  session (a hand-edited value survives off/on), else 4. Declared in `settings_ui_bridge.h` (missing from `actions.h`),
+  mapped in `action_button_pressed()` by the row title "Smart Shutdown", saved like the other switches.
+- Behaviour (ClockApp, Podometer, `main.cpp`):
+  - `ClockApp::enterDeepSleep()` sets the deadline: last user activity + hours. Last activity = the deep-sleep delay ago
+    (light-sleep timeout) or now (power key). Off -> no deadline.
+  - Deadline in RTC memory (`RTC_DATA_ATTR`), as `esp_rtc_get_time_us()` time: the RTC timer keeps counting in deep
+    sleep. Any boot other than a deep-sleep wake starts with no deadline; a boot to the UI clears it.
+  - Every deep sleep arms a timer wake for it (`smartShutdownArm()`): Podometer's ULP sleep
+    (`enter_deep_sleep_internal()`, `SLEEPER_ULP`) and ClockApp's GPIO0 sleep (`deepSleepOnButton()`, `SLEEPER_BUTTON`).
+    The ULP batch wakes re-arm it with the time left.
+  - Timer wake, no UI: `Podometer::handleUlpWakeAndSleep()` (steps folded into NVS first) or
+    `ClockApp::handleSmartShutdownWake()` (right after it in `app_main`). Due (1 min slack for RTC drift) and no USB
+    power -> AXP2101 power-off (`pmuPowerOff()`); the power key turns the watch back on. Not due -> back to sleep. On
+    USB power or PMU unreachable -> back to sleep, checked again in 1 h. GPIO0 held at the timer wake -> normal boot.
+  - ULP step batches are not user activity.
+  - `pmuPowerOff()` also replaces the existing power-off in `enterDeepSleep()`: if the power is still on 2 s after the
+    shutdown write, it falls back to deep sleep instead of spinning forever.
+- SD card power in deep sleep: not switchable. Schematic: the card's VDD is VCC3V3 (DCDC1), the ESP32-S3's own rail; no
+  separate PMU rail or enable pin.
+
+### Settings > Upgrade: verified download and install (`SettingsUpgrade.cpp`)
+- Version document: new field `file.hash` (`"file":{"hash":"..."}`, 64 hex digits, SHA-256 of the `.bin`).
+  `UpdateInfo.sha256` / `has_sha256`. Optional for the "up to date" answer; without it a newer release is not
+  downloaded ("Update refused").
+- `/sdcard/.temp/<name>` already there: its SHA-256 is checked (text + bar). Match -> used, no download. Else deleted and
+  downloaded again.
+- Download: progress bar (`lv_bar`) below the percentage text in the message box; hidden when the server sends no
+  length. After the download the file is read back from the SD card and hashed; mismatch -> deleted, "Download
+  corrupted".
+- Wi-Fi released once the file is verified (radio can stop, internal RAM back for the install).
+- Confirmation box: "Install" / "Cancel" footer buttons (close button = cancel, no answer in 2 min = cancel). Text: do not
+  switch the watch off, keep it plugged in, current power state (USB connected / battery %). Cancel keeps the file; the
+  next check reuses it.
+- Install: `fw_install` task (8 KB stack in internal RAM: flash writes cannot run from the PSRAM-stack worker), core 0,
+  prio 4. Reads the file once; each 4 KB block is hashed and passed to `esp_ota_write()` (`OTA_WITH_SEQUENTIAL_WRITES`:
+  erased as it goes). Hash of the written bytes != published hash -> `esp_ota_abort()`, nothing changes. Then
+  `esp_ota_end()` (image validation), `esp_ota_set_boot_partition()`, file deleted, `Settings::save()`, restart after
+  3 s. Box: text + bar, "Do NOT switch the watch off", no close button.
+- Failure at any step before the slot switch: the running firmware is untouched ("The current firmware is unchanged").
+- `isFirmwareBusy()` stays true after a successful install, until the restart (no sleep).
+- `Settings/CMakeLists.txt`: `REQUIRES app_update`.
+- Rollback: `main.cpp` `confirm_running_firmware()` after `t_done` (display up, apps installed, outside the LVGL lock):
+  running image `ESP_OTA_IMG_PENDING_VERIFY` -> `esp_ota_mark_app_valid_cancel_rollback()`. Without it, with
+  `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`, the next reset or deep-sleep wake returns to the previous firmware. No-op
+  when rollback is off. `main/CMakeLists.txt`: `REQUIRES app_update`.
+
+### `dev/release.py`: release a firmware version
+- Shows `FW_VERSION` (Settings.hpp), asks the new one (default patch + 1; must be higher, tag must not exist), writes it,
+  `idf.py build` (failure or Ctrl+C: old value put back). Warns if `IDF_PATH` is not the ESP-IDF `build/` was configured
+  with.
+- Copies `build/<app>.bin` to `<folder>/vX.Y.Z.bin` (refused if larger than ota_0), SHA-256, writes
+  `<folder>/version.json` (`last.t`, `last.n`, `url` = `<base url>/vX.Y.Z.bin`, `file.hash`).
+- Shows `git status`, asks, then `git add -A` (files that look like secrets, e.g. `.settings.json`, `*.pem`: left out
+  unless confirmed), commit "Release vX.Y.Z", annotated tag, push branch + tag. Optional `gh release create` with the
+  .bin if `gh` is installed.
+- Folder and base URL remembered in `dev/.release.local.json` (added to `.gitignore`).
 
 ## 5. What to do now
 

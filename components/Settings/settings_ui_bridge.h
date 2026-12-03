@@ -23,9 +23,17 @@ extern "C" {
 bool get_sleep_charge_button_value(void);
 void set_sleep_charge_button_value(bool value);
 
+// Display > "Smart Shutdown": settings.display.smart_shutdown (hours, 0 = off)
+bool get_smart_shutdown_value(void);
+void set_smart_shutdown_value(bool value);
+
 // Battery > "Display percentage" (also missing from actions.h)
 bool get_battery_perc_text_value(void);
 void set_battery_perc_text_value(bool value);
+
+// Display > "Enable Full Refresh": true = whole-screen refreshes only
+bool get_full_refresh_value(void);
+void set_full_refresh_value(bool enable);
 
 // Developer > "Enable Performance counter" (also missing from actions.h)
 bool get_developer_performance_value(void);
@@ -50,6 +58,8 @@ void set_application(const char *name, bool load_on_boot);
 bool get_application_status(const char *name);            // true: loaded on boot
 void action_application_clicked(lv_obj_t *item);          // create_list() row click -> set_application()
 
+// Developer > "Reboot Watch" button (LV_EVENT_CLICKED handler).
+void settings_reboot(lv_event_t *e);
 #ifdef __cplusplus
 }
 #endif

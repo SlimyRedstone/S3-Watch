@@ -8,14 +8,22 @@
 #include <cstring>
 #include <algorithm>
 #include <cstdlib>
+#include <atomic>
+#include <mutex>
+#include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
+#include "freertos/task.h"
+#include "esp_system.h"
 #include "bsp/esp-bsp.h"
 #include "bsp_board_extra.h"
+#include "screen.h"
 #include "cJSON.h"
 #include "esp_timer.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "mbedtls/sha256.h"                             // settings sync hash
+#include "src/display/lv_display_private.h"            // perf_label / perf timer (no public toggle), rendering_in_progress
 #if LV_USE_PERF_MONITOR
-#include "src/display/lv_display_private.h"            // perf_label / perf timer: LVGL 9.2 has no public toggle
 #include "src/others/sysmon/lv_sysmon_private.h"
 #endif
 
@@ -66,6 +74,7 @@ static constexpr const char *ROW_BRIGHTNESS      = "Brightness";
 static constexpr const char *ROW_DIM             = "Dim screen on light sleep";
 static constexpr const char *ROW_BTN_WAKE        = "User button wake-up";
 static constexpr const char *ROW_NO_SLEEP_CHARGE = "Disable sleep when charging";
+static constexpr const char *ROW_SMART_SHUTDOWN  = "Smart Shutdown";
 static constexpr const char *ROW_LS_BRIGHTNESS   = "Brightness (Light Sleep)";
 static constexpr const char *ROW_LS_DELAY        = "Time before light sleep";
 static constexpr const char *ROW_DS_DELAY        = "Time before deep sleep";
@@ -77,6 +86,7 @@ static constexpr const char *IP_LABEL_PREFIX     = "IP Address: ";   // get_wifi
 static constexpr const char *ROW_BLUETOOTH       = "Enable Bluetooth";
 static constexpr const char *ROW_ESPNOW          = "Enable ESP-Now";
 static constexpr const char *ROW_PERF_COUNTER    = "Enable Performance counter";
+static constexpr const char *ROW_FULL_REFRESH    = "Enable Full Refresh";
 static constexpr const char *ROW_BATTERY_PERCENT = "Display percentage";
 
 extern "C" {
@@ -105,6 +115,17 @@ extern "C" {
 
     bool get_sleep_charge_button_value(void)   { return Settings::cfg.display.disable_sleep_on_charge; }
     void set_sleep_charge_button_value(bool v) { Settings::cfg.display.disable_sleep_on_charge = v; }
+
+    // Display > "Smart Shutdown". The switch is on/off, the setting is hours
+    // (0 = off): off -> 0, on -> the last hours used this session (a value
+    // hand-edited in the file survives an off/on), else the default (4 h).
+    bool get_smart_shutdown_value(void)        { return Settings::cfg.display.smart_shutdown_h > 0; }
+    void set_smart_shutdown_value(bool on)     {
+        static int s_last_h = Settings::SMART_SHUTDOWN_DEFAULT_H;
+        int &h = Settings::cfg.display.smart_shutdown_h;
+        if (h > 0) s_last_h = h;
+        h = on ? s_last_h : 0;
+    }
 
     bool get_vibrations_value(void)            { return Settings::cfg.audio.vibrations; }
     void set_vibrations_value(bool value)      { Settings::cfg.audio.vibrations = value; }
@@ -156,13 +177,18 @@ extern "C" {
         Settings::applyBatteryPercentage();
     }
 
+    // Display > "Enable Full Refresh": whole-screen refreshes only (see Settings::applyFullRefresh()).
+    bool get_full_refresh_value(void)          { return Settings::cfg.display.full_refresh; }
+    void set_full_refresh_value(bool enable)   {
+        Settings::cfg.display.full_refresh = enable;
+        Settings::applyFullRefresh();
+    }
+
     bool get_developer_performance_value(void)                { return Settings::cfg.developer.performance_counter; }
     void set_developer_performance_value(bool value)          {
         Settings::cfg.developer.performance_counter = value;
         Settings::applyPerformanceCounter();
     }
-
-
 
     const char *get_version_value(const char* prefix, const char *suffix) {
         // static: the generated UI keeps the returned pointer (label text),
@@ -194,6 +220,7 @@ extern "C" {
             if      (strcmp(name, ROW_DIM) == 0)             set_dim_screen_value(on);
             else if (strcmp(name, ROW_BTN_WAKE) == 0)        set_user_wake_up_button_value(on);
             else if (strcmp(name, ROW_NO_SLEEP_CHARGE) == 0) set_sleep_charge_button_value(on);
+            else if (strcmp(name, ROW_SMART_SHUTDOWN) == 0)  set_smart_shutdown_value(on);
             else if (strcmp(name, ROW_VIBRATIONS) == 0)      { set_vibrations_value(on); if (on) Settings::vibrate(); }
             else if (strcmp(name, ROW_WIFI) == 0)            set_wifi_value(on);
             else if (strcmp(name, ROW_WIFI_BOOT_OFF) == 0)   set_wifi_disable_on_boot_value(on);
@@ -205,6 +232,7 @@ extern "C" {
             }
             else if (strcmp(name, ROW_ESPNOW) == 0)          set_espnow_value(on);
             else if (strcmp(name, ROW_PERF_COUNTER) == 0)    set_developer_performance_value(on);
+            else if (strcmp(name, ROW_FULL_REFRESH) == 0)    set_full_refresh_value(on);
             else if (strcmp(name, ROW_BATTERY_PERCENT) == 0) set_battery_perc_text_value(on);
             else { ESP_UTILS_LOGW("switch '%s' not mapped", name); return; }
             ESP_UTILS_LOGI("switch '%s' -> %d", name, (int)on);
@@ -253,6 +281,20 @@ extern "C" {
         }
         Settings::saveLater();
     }
+
+
+    /* static const char * kb_azerty_map[] = {"A", "Z", "E", "R", "T", "Y", "U", "I", "O", "P", LV_SYMBOL_BACKSPACE, "\n", "Q", "S", "D", "F", "G", "J", "K", "L", "M",  LV_SYMBOL_NEW_LINE, "\n", "W", "X", "C", "V", "B", "N", ",", ".", ":", "!", "?", "\n", LV_SYMBOL_CLOSE, " ",  " ", " ", LV_SYMBOL_OK, NULL };
+
+    static const lv_buttonmatrix_ctrl_t kb_azerty_ctrl[] = {4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 6, 4, 4, 4, 4, 4, 4, 4, 4, 4, 6, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 2, LV_BUTTONMATRIX_CTRL_HIDDEN | 2, 6, LV_BUTTONMATRIX_CTRL_HIDDEN | 2, 2 };
+
+    static const char * kb_hex_map[] = { 
+        " ", "1", "2", "3", " ", LV_SYMBOL_BACKSPACE, "\n",
+        " ", "4", "5", "6", "0", "\n",
+        " ", "7", "8", "9", " ", "\n",
+        "A", "B", "C", "D", "E", "F", "\n",
+        LV_SYMBOL_CLOSE, " ", " ", " ", LV_SYMBOL_OK, NULL
+    
+    }; */
 }
 static constexpr int SD_ICON_ID = 1001;
 static constexpr int BT_ICON_ID = 1002;
@@ -346,23 +388,56 @@ bool Settings::_bt_connected  = false;
 bool Settings::_bt_icon_shown = false;
 Settings::BluetoothHandler Settings::_bt_handler = nullptr;
 lv_timer_t *Settings::_save_timer = nullptr;
-static bool s_sd_mounted    = false;
-static bool s_load_attempted = false;
-static uint32_t s_sd_hash   = 0;             // hash of the text the SD file holds (0 = unknown: write it)
 static constexpr size_t CFG_FILE_MAX = 8192; // 10 Wi-Fi networks with 64-char keys still fit
 
+// SD card state, written by the "settings_sd" task, read from any task.
+enum : int { SD_PENDING, SD_MOUNTED, SD_ABSENT };
+static std::atomic<int>   s_sd_state{SD_PENDING};
+static std::once_flag     s_load_once;
+static StaticEventGroup_t s_sd_events_buf;
+static EventGroupHandle_t s_sd_events = nullptr;     // SD_DONE_BIT: mount ended (card or not), sync done
+static constexpr EventBits_t SD_DONE_BIT   = BIT0;
+static constexpr uint32_t    SD_TASK_STACK = 6144;   // FAT, cJSON, NVS, status-bar icon: internal RAM, freed on exit
+static constexpr UBaseType_t SD_TASK_PRIO  = 5;      // mostly waits on the card
+static constexpr BaseType_t  SD_TASK_CORE  = 0;      // SDMMC interrupt on core 0, as when app_main mounted it
+
+// SHA-256 digest of a settings text. All zero = none / unknown (also what a
+// failed hash gives; a real all-zero digest does not happen).
+struct TextHash {
+    uint8_t b[32] = {};
+    bool empty() const
+    {
+        for (uint8_t v : b) if (v != 0) return false;
+        return true;
+    }
+    bool operator==(const TextHash &o) const { return memcmp(b, o.b, sizeof(b)) == 0; }
+    bool operator!=(const TextHash &o) const { return !(*this == o); }
+};
+
+// save() (LVGL task, main task) vs the SD sync: one at a time. Guards the
+// three hashes below. Empty = none / unknown in all three.
+static std::mutex s_store_mux;
+static TextHash s_sd_hash;                   // text the SD file holds (empty: unknown, write it)
+static TextHash s_flash_hash;                // text the flash copy holds (empty: no copy / unknown)
+static TextHash s_sync_hash;                 // NVS CFG_NVS_SYNC_KEY: text both held at the last sync
+static constexpr const char *LEGACY_SYNC_KEY = "sync_hash";   // u32 FNV-1a, before SHA-256
+
+static bool s_sd_icon_added = false;         // LVGL lock
+
 // ---------------------------------------------------------------------------
-// Config storage: SD file (primary, user-editable) + NVS copy (fallback).
+// Config storage: flash copy (NVS, loaded at boot) + SD file (user-editable,
+// synced in the background, see ensureLoaded()).
 // ---------------------------------------------------------------------------
 
-static uint32_t text_hash(const char *s)     // FNV-1a, never 0
+// SHA-256 of the text (hardware SHA unit through mbedTLS). Empty on failure.
+static TextHash text_hash(const char *s)
 {
-    uint32_t h = 2166136261u;
-    for (; *s != '\0'; s++) {
-        h ^= (uint8_t)*s;
-        h *= 16777619u;
+    TextHash h;
+    if (mbedtls_sha256((const unsigned char *)s, strlen(s), h.b, /*is224=*/0) != 0) {
+        ESP_UTILS_LOGE("SHA-256 of the settings text failed");
+        h = TextHash{};
     }
-    return (h != 0) ? h : 1;
+    return h;
 }
 
 static bool nvs_ready()
@@ -381,7 +456,7 @@ static bool nvs_ready()
 }
 
 // Whole file in a heap buffer (caller frees), nullptr if missing or empty.
-// Heap, not stack: this runs on the main task (3.5 KB stack).
+// Heap, not stack: 8 KB on the settings_sd task's 6 KB stack would not fit.
 static char *read_sd_file(const char *path, bool *exists)
 {
     *exists = false;
@@ -422,13 +497,11 @@ static char *read_flash_copy()
     return buf;
 }
 
-// Writes the flash copy unless it already holds exactly this text (flash wear).
-static bool write_flash_copy(const char *text)
+// Writes the flash copy unless it already holds this text (flash wear).
+// text_h = text_hash(text); empty (hash failed) = always written. s_store_mux held.
+static bool write_flash_copy(const char *text, const TextHash &text_h)
 {
-    char *old = read_flash_copy();
-    const bool same = (old != nullptr && strcmp(old, text) == 0);
-    free(old);
-    if (same) return true;
+    if (!text_h.empty() && text_h == s_flash_hash) return true;
     if (!nvs_ready()) return false;
 
     nvs_handle_t h;
@@ -442,7 +515,43 @@ static bool write_flash_copy(const char *text)
         ESP_UTILS_LOGE("Settings copy to flash failed (%s)", esp_err_to_name(e));
         return false;
     }
+    s_flash_hash = text_h;
     ESP_UTILS_LOGI("Settings copied to flash");
+    return true;
+}
+
+// Sync hash (CFG_NVS_SYNC_KEY), empty if never stored (or the old u32 key only).
+static TextHash read_sync_hash()
+{
+    TextHash v;
+    if (!nvs_ready()) return v;
+    nvs_handle_t h;
+    if (nvs_open(Settings::CFG_NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) return v;
+    size_t len = sizeof(v.b);
+    if (nvs_get_blob(h, Settings::CFG_NVS_SYNC_KEY, v.b, &len) != ESP_OK || len != sizeof(v.b)) v = TextHash{};
+    nvs_close(h);
+    return v;
+}
+
+// SD file and flash copy both hold text_h. s_store_mux held.
+static bool store_sync_hash(const TextHash &text_h)
+{
+    if (text_h.empty()) return false;                   // hash failed: nothing to compare with later
+    if (text_h == s_sync_hash) return true;
+    if (!nvs_ready()) return false;
+    nvs_handle_t h;
+    esp_err_t e = nvs_open(Settings::CFG_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (e == ESP_OK) {
+        e = nvs_set_blob(h, Settings::CFG_NVS_SYNC_KEY, text_h.b, sizeof(text_h.b));
+        nvs_erase_key(h, LEGACY_SYNC_KEY);              // old u32 entry; ESP_ERR_NVS_NOT_FOUND once gone
+        if (e == ESP_OK) e = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (e != ESP_OK) {
+        ESP_UTILS_LOGE("Settings sync hash not saved (%s)", esp_err_to_name(e));
+        return false;
+    }
+    s_sync_hash = text_h;
     return true;
 }
 
@@ -461,49 +570,125 @@ static bool write_sd_file(const char *text)
     return true;
 }
 
+// Was: mount the SD card, then load. A card that had lost power (PMU off)
+// takes ~2 s to answer, and app install waited for it. Now the flash copy
+// loads at once and the card is handled by sdSync() in the background.
 bool Settings::ensureLoaded()
 {
-    if (s_load_attempted) return s_sd_mounted;
-    s_load_attempted = true;
-    nvs_ready();
-
-    // 1. SD file. A file that is not JSON (bad hand edit, write cut by a
-    //    power loss) is kept aside for the user instead of being overwritten.
-    const char *source = nullptr;
-    if (bsp_sdcard_mount() == ESP_OK) {
-        s_sd_mounted = true;
-        bool exists = false;
-        char *text = read_sd_file(CFG_PATH, &exists);
-        if (text != nullptr && loadFromText(text)) {
-            source = "SD card";
-            s_sd_hash = text_hash(text);
-        } else if (exists) {
-            remove(CFG_BAD_PATH);
-            const bool kept = (rename(CFG_PATH, CFG_BAD_PATH) == 0);
-            ESP_UTILS_LOGE("%s is not valid JSON%s", CFG_PATH, kept ? ", renamed to .settings.bad.json" : "");
-        }
-        free(text);
-    } else {
-        ESP_UTILS_LOGW("SD card not mounted: settings from the copy in flash");
-    }
-
-    // 2. Flash copy (no SD card, no file, or a broken file).
-    if (source == nullptr) {
+    std::call_once(s_load_once, [] {
+        nvs_ready();
+        const char *source = nullptr;
         char *text = read_flash_copy();
         if (text != nullptr && loadFromText(text)) source = "flash";
         else if (text != nullptr) ESP_UTILS_LOGE("Settings copy in flash is not valid JSON");
+        s_flash_hash = (text != nullptr) ? text_hash(text) : TextHash{};
         free(text);
-    }
-    if (source == nullptr) {
-        ESP_UTILS_LOGW("No saved settings: defaults");
-        wifiListFromJson(nullptr);
-    }
-    ESP_UTILS_LOGI("Settings source: %s", (source != nullptr) ? source : "defaults");
+        if (source == nullptr) {
+            ESP_UTILS_LOGW("No saved settings: defaults");
+            wifiListFromJson(nullptr);
+        }
+        s_sync_hash = read_sync_hash();
+        ESP_UTILS_LOGI("Settings source: %s (SD card: background)", (source != nullptr) ? source : "defaults");
 
-    // 3. SD file and flash copy in line with cfg: restores a missing SD file,
-    //    adds keys missing from an older file, mirrors SD edits to flash.
-    save();
-    return s_sd_mounted;
+        s_sd_events = xEventGroupCreateStatic(&s_sd_events_buf);
+        if (xTaskCreatePinnedToCore(&Settings::sdSyncTask, "settings_sd", SD_TASK_STACK, nullptr, SD_TASK_PRIO,
+                                    nullptr, SD_TASK_CORE) != pdPASS) {
+            ESP_UTILS_LOGW("SD task not created: mounting inline");
+            sdSync(/*show_icon=*/false);           // the caller may hold the LVGL lock, or wait on a task that does
+        }
+    });
+    return isSdMounted();
+}
+
+void Settings::sdSyncTask(void *)
+{
+    sdSync(/*show_icon=*/true);
+    vTaskDelete(nullptr);
+}
+
+void Settings::sdSync(bool show_icon)
+{
+    if (bsp_sdcard_mount() != ESP_OK) {
+        s_sd_state = SD_ABSENT;
+        ESP_UTILS_LOGW("SD card not mounted: settings from the copy in flash only");
+    } else {
+        // Read and parse outside the lock: save() from the UI does not wait for it.
+        bool exists = false;
+        char *text = read_sd_file(CFG_PATH, &exists);
+        bool valid = false;
+        if (text != nullptr) {
+            cJSON *j = cJSON_Parse(text);
+            valid = (j != nullptr);
+            cJSON_Delete(j);
+        }
+
+        std::lock_guard<std::mutex> lock(s_store_mux);
+        bool bring_in_line = true;
+        const TextHash sd_h = valid ? text_hash(text) : TextHash{};
+        if (valid && sd_h.empty()) {
+            // Hash failed: an outside edit cannot be told apart. Neither
+            // restart (could loop) nor overwrite the file now; the next
+            // save() from the watch rewrites it (s_sd_hash unknown).
+            ESP_UTILS_LOGE("%s not compared (hash failed): left as is", CFG_PATH);
+            s_sd_hash = TextHash{};
+            bring_in_line = false;
+        } else if (valid) {
+            // No sync hash yet (first boot with this firmware, or the old
+            // FNV-1a one): both media were written with the same text, so the
+            // flash copy stands in for it.
+            const TextHash &base = !s_sync_hash.empty() ? s_sync_hash : s_flash_hash;
+            s_sd_hash = sd_h;
+            if (sd_h != base) {
+                // Edited outside the watch: it becomes the internal copy.
+                if (write_flash_copy(text, sd_h) && store_sync_hash(sd_h)) {
+                    ESP_UTILS_LOGW("%s changed outside the watch: internal copy updated, restarting to apply it",
+                                   CFG_PATH);
+                    free(text);
+                    esp_restart();
+                }
+                // Not restarting (no loop on a failing NVS), and not writing
+                // cfg over the edit: the next save() from the watch will.
+                ESP_UTILS_LOGE("%s changed outside the watch, but the internal copy could not be updated", CFG_PATH);
+                bring_in_line = false;
+            }
+        } else if (exists) {
+            // Bad hand edit, or a write cut by a power loss: kept for the user.
+            remove(CFG_BAD_PATH);
+            const bool kept = (rename(CFG_PATH, CFG_BAD_PATH) == 0);
+            ESP_UTILS_LOGE("%s is not valid JSON%s", CFG_PATH, kept ? ", renamed to .settings.bad.json" : "");
+            s_sd_hash = TextHash{};
+        } else {
+            s_sd_hash = TextHash{};                     // no file: written below
+        }
+        free(text);
+
+        s_sd_state = SD_MOUNTED;
+        // Unchanged file: missing file, changes made on the watch since the
+        // last sync (card out, or before this mount ended), keys added by a
+        // newer firmware. Writes only what differs; updates the sync hash.
+        if (bring_in_line) saveLocked();
+    }
+    xEventGroupSetBits(s_sd_events, SD_DONE_BIT);       // before the LVGL lock: waitSdCard() callers may hold it
+    ESP_LOGI("TIMING", "t_sd=%lld us (%s)", esp_timer_get_time(), isSdMounted() ? "mounted" : "no card");
+
+    // Before the display exists there is no lock to take (and nothing to show).
+    if (show_icon && isSdMounted() && lv_display_get_default() != nullptr && bsp_display_lock(0 /*forever*/)) {
+        showSdIcon();
+        bsp_display_unlock();
+    }
+}
+
+void Settings::showSdIcon()
+{
+    if (s_sd_icon_added || !isSdMounted()) return;
+    auto *bar = statusBar();
+    if (bar == nullptr) return;                         // Settings not installed yet: its init() calls this again
+    systems::phone::StatusBarIcon::Data icon = {};
+    icon.size  = gui::StyleSize::SQUARE(16);
+    icon.icon.image_num = 1;
+    icon.icon.images[0] = gui::StyleImage::IMAGE(&sd_card_icon);
+    bar->addIcon(icon, /*area_index=*/2, SD_ICON_ID);
+    s_sd_icon_added = true;
 }
 
 bool Settings::loadFromText(const char *text)
@@ -532,12 +717,21 @@ bool Settings::loadFromText(const char *text)
         cJSON *disp = cJSON_GetObjectItem(root, "display");
         if (cJSON_IsObject(disp)) {
             cfg.display.brightness              = json_int (disp, "brightness",              d.display.brightness, 1, 100);
+            cfg.display.full_refresh            = json_bool(disp, "full_refresh",            d.display.full_refresh);
             cfg.display.dim_screen              = json_bool(disp, "dim_screen",              d.display.dim_screen);
             cfg.display.user_button_wake_up     = json_bool(disp, "user_button_wake_up",     d.display.user_button_wake_up);
             cfg.display.disable_sleep_on_charge = json_bool(disp, "disable_sleep_on_charge", d.display.disable_sleep_on_charge);
             cfg.display.light_sleep_brightness  = json_int (disp, "light_sleep_brightness",  d.display.light_sleep_brightness, 1, 255);
             cfg.display.light_sleep_delay_s     = json_int (disp, "light_sleep_delay_s",     d.display.light_sleep_delay_s, 5, 30);
             cfg.display.deep_sleep_delay_s      = json_int (disp, "deep_sleep_delay_s",      d.display.deep_sleep_delay_s, 10, 60);
+            // Hours, 0 = off. A hand-written true / false is taken too (true = default hours).
+            cJSON *ssd = cJSON_GetObjectItem(disp, "smart_shutdown");
+            if (cJSON_IsBool(ssd)) {
+                cfg.display.smart_shutdown_h = cJSON_IsTrue(ssd) ? d.display.smart_shutdown_h : 0;
+            } else {
+                cfg.display.smart_shutdown_h = json_int(disp, "smart_shutdown", d.display.smart_shutdown_h,
+                                                        0, SMART_SHUTDOWN_MAX_H);
+            }
         }
         cJSON *audio = cJSON_GetObjectItem(root, "audio");
         if (cJSON_IsObject(audio)) {
@@ -596,12 +790,14 @@ char *Settings::buildJson()
 
     cJSON *disp = cJSON_AddObjectToObject(root, "display");
     cJSON_AddNumberToObject(disp, "brightness",              cfg.display.brightness);
+    cJSON_AddBoolToObject  (disp, "full_refresh",            cfg.display.full_refresh);
     cJSON_AddBoolToObject  (disp, "dim_screen",              cfg.display.dim_screen);
     cJSON_AddBoolToObject  (disp, "user_button_wake_up",     cfg.display.user_button_wake_up);
     cJSON_AddBoolToObject  (disp, "disable_sleep_on_charge", cfg.display.disable_sleep_on_charge);
     cJSON_AddNumberToObject(disp, "light_sleep_brightness",  cfg.display.light_sleep_brightness);
     cJSON_AddNumberToObject(disp, "light_sleep_delay_s",     cfg.display.light_sleep_delay_s);
     cJSON_AddNumberToObject(disp, "deep_sleep_delay_s",      cfg.display.deep_sleep_delay_s);
+    cJSON_AddNumberToObject(disp, "smart_shutdown",          cfg.display.smart_shutdown_h);
 
     cJSON *audio = cJSON_AddObjectToObject(root, "audio");
     cJSON_AddBoolToObject  (audio, "vibrations",         cfg.audio.vibrations);
@@ -627,10 +823,19 @@ char *Settings::buildJson()
     return out;
 }
 
-// One JSON text for both media. The SD file is rewritten only when the text
-// differs from what it holds (s_sd_hash), the flash copy only when it differs
-// from the stored blob. A failed SD write (card pulled out) still updates flash.
 bool Settings::save()
+{
+    std::lock_guard<std::mutex> lock(s_store_mux);
+    return saveLocked();
+}
+
+// One JSON text for both media. Each is rewritten only when the text differs
+// from what it holds (s_flash_hash, s_sd_hash). A failed SD write (card pulled
+// out) still updates flash. When both end up holding the same text, its hash
+// is the new sync hash: the next boot then only hashes the SD file.
+// Before the background mount ends: flash only, sync hash untouched, so
+// sdSync() sees an unchanged SD file and writes these changes to it.
+bool Settings::saveLocked()
 {
     char *text = buildJson();
     if (text == nullptr) {
@@ -638,16 +843,20 @@ bool Settings::save()
         return false;
     }
     bool ok = true;
-    const uint32_t h = text_hash(text);
-    if (s_sd_mounted && h != s_sd_hash) {
-        if (write_sd_file(text)) {
-            s_sd_hash = h;
-            ESP_UTILS_LOGI("Settings saved to SD");
-        } else {
-            ok = false;
+    const TextHash h = text_hash(text);                 // empty if the hash failed: both written, no sync hash
+    const bool flash_ok = write_flash_copy(text, h);
+    if (!flash_ok) ok = false;
+    if (isSdMounted()) {
+        if (h.empty() || h != s_sd_hash) {
+            if (write_sd_file(text)) {
+                s_sd_hash = h;
+                ESP_UTILS_LOGI("Settings saved to SD");
+            } else {
+                ok = false;
+            }
         }
+        if (flash_ok && !h.empty() && s_sd_hash == h && !store_sync_hash(h)) ok = false;
     }
-    if (!write_flash_copy(text)) ok = false;
     cJSON_free(text);
     return ok;
 }
@@ -683,14 +892,14 @@ void Settings::setPanelBrightness(int percent)
     // LVGL flush and that handle has no locking of its own: serialise with
     // the LVGL task. The port mutex is recursive, so this is also fine from
     // the LVGL task itself. Before the display exists there is no lock to
-    // take and the BSP call is a no-op (it checks its panel handle).
+    // take and screen_set_brightness() is a no-op (ESP_ERR_INVALID_STATE).
     const bool lvgl_up = (lv_display_get_default() != nullptr);
     bool locked = false;
     if (lvgl_up) {
         locked = bsp_display_lock(1000);
         if (!locked) ESP_UTILS_LOGW("Brightness: LVGL lock timeout, proceeding unlocked");
     }
-    bsp_display_brightness_set(percent);
+    screen_set_brightness(percent);
     if (locked) bsp_display_unlock();
 }
 
@@ -737,6 +946,45 @@ bool Settings::applyBluetooth()
     return _bt_handler(cfg.bluetooth.enabled);
 }
 
+// Display > "Enable Full Refresh". LV_EVENT_INVALIDATE_AREA hands over the area
+// lv_inv_area() is about to store: widened to the whole screen, every refresh
+// redraws and flushes the full 410x502 frame, in 20-line stripes through the
+// internal DMA buffers. LV_DISPLAY_RENDER_MODE_FULL is not used: it needs a
+// full-frame buffer (411 KB, so PSRAM), which the SPI driver copies through
+// internal DMA bounce buffers on every flush (the failure main.cpp avoids).
+// Registered after the port's own callback; the full screen (even x1/y1, odd
+// x2/y2) also suits the SH8601 rounder.
+//
+// Not while rendering: get_max_row() (lv_refr.c) sends this event too, with a
+// probe area (0,0)-(0,n-1), to round the strip height. Widened to the screen
+// it never fits the 20-line buffer, get_max_row() returns 0 and refr_area()
+// loops for ever on y2 < y1 strips ("start position must be smaller than end
+// position", task watchdog). Real invalidations never come while rendering
+// (lv_inv_area() asserts it).
+static void full_refresh_cb(lv_event_t *e)
+{
+    auto *area = static_cast<lv_area_t *>(lv_event_get_param(e));
+    auto *disp = static_cast<lv_display_t *>(lv_event_get_current_target(e));
+    if (area == nullptr || disp == nullptr) return;
+    if (disp->rendering_in_progress) return;
+    area->x1 = 0;
+    area->y1 = 0;
+    area->x2 = lv_display_get_horizontal_resolution(disp) - 1;
+    area->y2 = lv_display_get_vertical_resolution(disp) - 1;
+}
+
+void Settings::applyFullRefresh()
+{
+    lv_display_t *disp = lv_display_get_default();
+    if (disp == nullptr) return;
+    lv_display_remove_event_cb_with_user_data(disp, full_refresh_cb, nullptr);   // never twice
+    if (cfg.display.full_refresh) {
+        lv_display_add_event_cb(disp, full_refresh_cb, LV_EVENT_INVALIDATE_AREA, nullptr);
+    }
+    lv_obj_invalidate(lv_screen_active());
+    ESP_UTILS_LOGI("Display refresh: %s", cfg.display.full_refresh ? "full screen" : "changed areas only");
+}
+
 void Settings::applyPerformanceCounter()
 {
 #if LV_USE_PERF_MONITOR
@@ -776,7 +1024,17 @@ void Settings::applyPerformanceCounter()
 
 bool Settings::isSdMounted()
 {
-    return s_sd_mounted;
+    return s_sd_state == SD_MOUNTED;
+}
+
+bool Settings::waitSdCard(uint32_t timeout_ms)
+{
+    ensureLoaded();                                     // starts the mount if nobody did yet
+    if (s_sd_events != nullptr && s_sd_state == SD_PENDING) {
+        const TickType_t wait = (timeout_ms == UINT32_MAX) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
+        xEventGroupWaitBits(s_sd_events, SD_DONE_BIT, pdFALSE, pdTRUE, wait);
+    }
+    return isSdMounted();
 }
 
 bool Settings::isCharging()
@@ -918,23 +1176,14 @@ Settings::~Settings()
 
 bool Settings::init()
 {
-    ESP_UTILS_LOGI("init -> open PMU, mount SD, load config, start status feed");
+    ESP_UTILS_LOGI("init -> open PMU, load config, start status feed");
 
     pmu_open();
 
-    if (ensureLoaded()) {
-        auto *phone = getSystem();
-        if (phone) {
-            auto *bar = phone->getDisplay().getStatusBar();
-            if (bar) {
-                systems::phone::StatusBarIcon::Data icon = {};
-                icon.size  = gui::StyleSize::SQUARE(16);
-                icon.icon.image_num = 1;
-                icon.icon.images[0] = gui::StyleImage::IMAGE(&sd_card_icon);
-                bar->addIcon(icon, /*area_index=*/2, SD_ICON_ID);
-            }
-        }
-    }
+    // SD icon now if the background mount already ended, else sdSync() adds
+    // it when it does (both under the LVGL lock).
+    ensureLoaded();
+    showSdIcon();
 
     // Wi-Fi: connect now, or stand by for an app's request (wifi.disabled_on_boot).
     applyWifi();
@@ -944,6 +1193,7 @@ bool Settings::init()
 
     // Performance counter visibility from the saved config (hidden by default).
     applyPerformanceCounter();
+    applyFullRefresh();
 
     // Status bar: Wi-Fi icon visibility, battery percentage, clock position.
     refreshWifiIcon();

@@ -4,6 +4,8 @@
 #include "esp_timer.h"
 #include "esp_random.h"
 #include "nvs_flash.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -304,7 +306,8 @@ static esp_err_t ble_mouse_init(const char *name)
 }
 
 // Settings "Enable Bluetooth" switch (registered via Settings::setBluetoothHandler).
-// Runs on the LVGL task (switch handler) or on the main task at app init.
+// Runs on the LVGL task (switch handler), on the boot task below, or inline at
+// app init if that task could not be created.
 // Stopping blocks until the NimBLE host task has exited, a few ms.
 // The BLE controller allocates from internal SRAM only and the library asserts
 // instead of failing when that runs out. Check first; the host heap is in
@@ -312,7 +315,9 @@ static esp_err_t ble_mouse_init(const char *name)
 static constexpr size_t BLE_MIN_INTERNAL_FREE  = 72 * 1024;
 static constexpr size_t BLE_MIN_INTERNAL_BLOCK = 24 * 1024;
 
-static bool ble_set_enabled(bool enable)
+// Caller holds Settings::radioLock(): one start / stop at a time, and no
+// Wi-Fi start in between the RAM check and the controller allocation.
+static bool ble_set_enabled_locked(bool enable)
 {
     using esp_brookesia::apps::Settings;
     if (enable) {
@@ -354,6 +359,41 @@ static bool ble_set_enabled(bool enable)
     s_input_h = s_consumer_h = s_boot_in_h = 0;
     notify_app(false);                        // status-bar icon + app label
     return !s_nimble_up;
+}
+
+static bool ble_set_enabled(bool enable)
+{
+    esp_brookesia::apps::Settings::radioLock();
+    const bool ok = ble_set_enabled_locked(enable);
+    esp_brookesia::apps::Settings::radioUnlock();
+    return ok;
+}
+
+// Boot start of the stack, caller holds Settings::radioLock(). cfg is read
+// here, not at init: the Settings switch may have turned Bluetooth off since
+// (its handler waits for the lock, so it runs before or after this, never
+// during).
+static void ble_boot_start_locked()
+{
+    using esp_brookesia::apps::Settings;
+    if (Settings::cfg.bluetooth.enabled && !ble_set_enabled_locked(true)) {
+        ESP_UTILS_LOGW("Bluetooth enabled in Settings but could not start");
+    }
+}
+
+// Was ble_set_enabled(true) inline in BLEMouse::init(): nimble_port_init()
+// (controller + host) on app_main, during app install, with the LVGL lock
+// held. Now off that path. Core 0, as before: radio core (main.cpp), so the
+// controller interrupt stays there. Priority 1 = app_main's: shares core 0
+// with the rest of the boot instead of preempting it.
+// arg != nullptr: BLEMouse::init() already holds the radio lock for us.
+static void ble_boot_task(void *arg)
+{
+    using esp_brookesia::apps::Settings;
+    if (arg == nullptr) Settings::radioLock();
+    ble_boot_start_locked();
+    Settings::radioUnlock();
+    vTaskDelete(nullptr);
 }
 
 static void send_mouse_report(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel = 0)
@@ -459,12 +499,22 @@ bool BLEMouse::init()
     // saved config is loaded before reading the Bluetooth switch.
     Settings::ensureLoaded();
     Settings::setBluetoothHandler(&ble_set_enabled);
-    if (Settings::cfg.bluetooth.enabled) {
-        if (!ble_set_enabled(true)) {
-            ESP_UTILS_LOGW("Bluetooth enabled in Settings but could not start");
-        }
-    } else {
+    if (!Settings::cfg.bluetooth.enabled) {
         ESP_UTILS_LOGI("Bluetooth disabled in Settings, stack not started");
+        return true;
+    }
+
+    // Stack started by ble_boot_task(), not here. The radio lock is taken now
+    // when free (no wait on the boot path), so a Wi-Fi start queued later by
+    // Settings::init() comes after Bluetooth, as when it started inline. The
+    // task releases it. Lock busy (Wi-Fi already starting): the task waits.
+    const bool locked = Settings::radioLock(0);
+    void *handover = reinterpret_cast<void *>(static_cast<uintptr_t>(locked));
+    if (xTaskCreatePinnedToCore(&ble_boot_task, "ble_boot", 4096, handover, 1, nullptr, 0) != pdPASS) {
+        ESP_UTILS_LOGW("BLE boot task not created: starting inline");
+        if (!locked) Settings::radioLock();
+        ble_boot_start_locked();
+        Settings::radioUnlock();
     }
     return true;
 }

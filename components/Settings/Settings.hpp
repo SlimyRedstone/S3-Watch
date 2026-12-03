@@ -20,9 +20,10 @@
  * JSON layout (/sdcard/.settings.json, same text in NVS "settings"/"json"):
  *   { "settings": {
  *       "device":    { "name" },
- *       "display":   { "brightness", "dim_screen", "user_button_wake_up",
+ *       "display":   { "brightness", "full_refresh", "dim_screen", "user_button_wake_up",
  *                      "disable_sleep_on_charge", "light_sleep_brightness",
- *                      "light_sleep_delay_s", "deep_sleep_delay_s" },
+ *                      "light_sleep_delay_s", "deep_sleep_delay_s",
+ *                      "smart_shutdown" (hours, 0 = off) },
  *       "audio":     { "vibrations", "vibration_duration", "volume" },
  *       "bluetooth": { "enabled" },
  *       "wifi":      { "enabled", "disabled_on_boot",
@@ -62,6 +63,11 @@ public:
     static constexpr int APPS_MAX     = 16;                // entries
     static constexpr int APP_NAME_MAX = 32;                // bytes per name, with the terminator
 
+    // settings.display.smart_shutdown, hours (0 = off). The switch turns it on
+    // at the last value used, else the default. Hand edits: 0..MAX.
+    static constexpr int SMART_SHUTDOWN_DEFAULT_H = 4;
+    static constexpr int SMART_SHUTDOWN_MAX_H     = 168;   // one week
+
     // ---- Persistent app config (read by other apps; saved to SD) ----
     // Defaults equal the initial values of the generated UI widgets.
     struct AppConfig {
@@ -73,12 +79,16 @@ public:
         } device;
         struct Display {
             int  brightness               = 85;    // 1..100 %  (slider "Brightness")
+            bool full_refresh             = false; // every refresh redraws the whole screen (applyFullRefresh())
             bool dim_screen               = false; // light sleep keeps the panel on at light_sleep_brightness
             bool user_button_wake_up      = false; // GPIO0 wakes from light/deep sleep
             bool disable_sleep_on_charge  = false; // no light/deep sleep while VBUS is present
             int  light_sleep_brightness   = 80;    // 1..255 (slider scale; panel takes %, see lightSleepBrightnessPercent())
             int  light_sleep_delay_s      = 15;    // 5..30 s of inactivity
             int  deep_sleep_delay_s       = 30;    // 10..60 s of inactivity (must exceed light_sleep_delay_s)
+            // settings.display.smart_shutdown: hours of total inactivity before
+            // the watch powers off, 0 = off (switch "Smart Shutdown").
+            int  smart_shutdown_h         = SMART_SHUTDOWN_DEFAULT_H;
         } display;
         struct Audio {
             bool vibrations               = false; // haptic tick on UI elements
@@ -110,15 +120,31 @@ public:
     static constexpr const char *CFG_BAD_PATH = "/sdcard/.settings.bad.json";   // unreadable file, kept for the user
     static constexpr const char *CFG_NVS_NAMESPACE = "settings";                // flash copy: NVS blob
     static constexpr const char *CFG_NVS_KEY       = "json";
+    // 32-byte blob: SHA-256 of the text the SD file and the flash copy both
+    // held at their last sync. At boot only the SD file is hashed and compared
+    // with it. Was "sync_hash" (u32 FNV-1a), erased at the first store.
+    static constexpr const char *CFG_NVS_SYNC_KEY  = "sync_sha256";
+    // Longest wait for the background SD mount: ESP-IDF gives a card up to 3 s
+    // to finish its power-up (300 x 10 ms ACMD41 polls), plus the FAT mount.
+    static constexpr uint32_t SD_WAIT_MS = 3500;
 
-    // Mount the SD card and load cfg once. Idempotent, safe from any app's
-    // init(): the registry order of app inits is not defined, so an app that
-    // needs a setting at init time (BLEMouse) calls this first.
-    // Source: the SD file; if the card or the file is missing or broken, the
-    // flash copy; else defaults. Then both are brought in line with cfg.
-    // Returns true when the SD card is mounted.
+    // Load cfg once, from the flash copy (NVS, a few ms; defaults if none),
+    // and start the SD card mount in the background ("settings_sd" task).
+    // Idempotent, safe from any app's init(): the registry order of app inits
+    // is not defined, so an app that needs a setting at init time (BLEMouse)
+    // calls this first. Returns isSdMounted(), usually false this early.
+    //
+    // Once mounted, SHA-256(SD file) is compared with the sync hash in NVS:
+    //  - equal: SD unchanged since the last sync. save() brings it in line
+    //    with cfg (changes made on the watch without the card, new keys);
+    //  - different: edited outside the watch. The flash copy becomes the SD
+    //    text, the sync hash is updated, the watch restarts so every app
+    //    starts with it (cfg is already in use, and the next save() would
+    //    write the old values over the edit). Edits on both sides: SD wins;
+    //  - not JSON: renamed to .settings.bad.json, rewritten from cfg;
+    //  - missing: written from cfg.
     static bool ensureLoaded();
-    // cfg -> SD file (when mounted) + flash copy. Each is written only when
+    // cfg -> flash copy + SD file (when mounted). Each is written only when
     // its content changes. Not from a task whose stack is in PSRAM (NVS write).
     static bool save();
     static void saveLater();                           // debounced save() (LVGL task only)
@@ -151,11 +177,26 @@ public:
     static bool applyBluetooth();                      // handler(cfg.bluetooth.enabled)
     static volatile bool bluetooth_running;            // set by the BLE app while the stack is up
 
+    // Radio stacks, one change at a time: Wi-Fi start (its worker task) and
+    // Bluetooth start / stop (BLE app). Started together, both pass their
+    // internal RAM checks, then run out, and the BT controller asserts instead
+    // of failing. No LVGL inside the lock. Binary semaphore, not a mutex:
+    // any task may release it (the BLE app takes it at init on the main task,
+    // its boot task releases it). timeout_ms UINT32_MAX = wait forever.
+    static bool radioLock(uint32_t timeout_ms = UINT32_MAX);
+    static void radioUnlock();
+
     // LVGL performance monitor (FPS / CPU / render+flush time, bottom right)
     // shown or hidden per cfg.developer.performance_counter. LVGL creates it
     // at display creation (CONFIG_LV_USE_PERF_MONITOR); hidden, its refresh
     // timer is paused too. Needs the LVGL lock (LVGL task or LvLockGuard).
     static void applyPerformanceCounter();
+
+    // Display refresh per cfg.display.full_refresh. On: every invalidated area
+    // is widened to the whole screen, so each refresh redraws and sends the
+    // full frame (still through the two 20-line DMA buffers of main.cpp). Off:
+    // only the changed areas (LVGL default). Needs the LVGL lock.
+    static void applyFullRefresh();
 
     // ---- Status bar (top-right icon area + clock) ----
     // Wi-Fi icon only while Wi-Fi or ESP-NOW is enabled: connected -> 3 bars,
@@ -177,30 +218,41 @@ public:
         uint16_t minor_num;
         uint16_t patch_num;
     };
-    static constexpr FirmwareVersion FW_VERSION = {0, 5, 0};    // installed firmware: bump on every release
+    static constexpr FirmwareVersion FW_VERSION = {0, 7, 1};    // installed firmware: bump on every release
     static FirmwareVersion getVersion() { return FW_VERSION; }
-    static const char *getVersionText();                        // "v0.5.0"
+    static const char *getVersionText();                        // "v0.7.0"
 
     // Latest release, as published at cfg.upgrade.src_url:
-    //   {"last":{"t":"v1.2.0","n":[1,2,0]}, "url":"https://.../v1.2.0.bin"}
+    //   {"last":{"t":"v1.2.0","n":[1,2,0]}, "url":"https://.../v1.2.0.bin",
+    //    "file":{"hash":"<64 hex digits: SHA-256 of the .bin>"}}
     struct UpdateInfo {
         FirmwareVersion version;                                // from "n" (or parsed from "t")
         char tag[32];                                           // "t", e.g. "v1.2.0"
         char url[256];                                          // firmware image
+        uint8_t sha256[32];                                     // "file.hash", valid if has_sha256
+        bool has_sha256;                                        // false: missing / not 64 hex digits
     };
     // Blocking HTTP(S) GET + parse. Do not call from the LVGL task. On failure
     // returns false with a user-readable reason in err.
     static bool fetchLatestVersion(UpdateInfo &out, char *err, size_t err_len);
-    // "Check for updates" button: Wi-Fi check, then version check and download
-    // to the SD card (/sdcard/.temp/) on a worker thread, with message boxes.
+    // "Check for updates" button, on a worker thread, with message boxes:
+    // Wi-Fi, version check, download to the SD card (/sdcard/.temp/, reused
+    // when already there), SHA-256 check, confirmation, install to the other
+    // OTA slot, restart. See SettingsUpgrade.cpp.
     static void checkForUpdates();
     // Update check, download or install running: ClockApp does not sleep
     // (deep sleep would cut the download or the flash write).
     static bool isFirmwareBusy();
     // Station connected with an IP (= wifiStatus() == CONNECTED).
     static bool isWifiConnected();
-    // SD card mounted at boot (settings file, firmware downloads).
+    // SD card mounted (settings file, firmware downloads). False while the
+    // background mount started by ensureLoaded() is still running.
     static bool isSdMounted();
+    // Waits for the background mount to end (card ready or absent), then
+    // isSdMounted(). For code that reads the card early (Sonometer options).
+    // Blocks the caller: on the LVGL task only right after a cold power-on
+    // (card power-up, ~2 s), else it returns at once.
+    static bool waitSdCard(uint32_t timeout_ms = SD_WAIT_MS);
 
     // ---- Wi-Fi (SettingsWifi.cpp) ----
     // Settings owns the radio, any app may ask for a connection (baton):
@@ -322,6 +374,10 @@ protected:
 private:
     static bool loadFromText(const char *text);       // JSON -> cfg; false if not JSON
     static char *buildJson();                          // cfg -> JSON text (cJSON_free())
+    static bool saveLocked();                          // save(), storage lock held
+    static void sdSync(bool show_icon);                // mount + compare + sync (see ensureLoaded())
+    static void sdSyncTask(void *arg);                 // sdSync() on the "settings_sd" task
+    static void showSdIcon();                          // status-bar SD icon once mounted (LVGL lock held)
     // settings.wifi.ssid / pass <-> the network list (SettingsWifi.cpp).
     static void wifiListFromJson(cJSON *wifi);
     static void wifiListToJson(cJSON *wifi);

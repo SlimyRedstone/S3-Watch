@@ -32,6 +32,8 @@ public:
 
     // Fast path for a ULP wake: fold the batch into NVS and go straight back
     // to deep sleep, without ever powering the display or building any UI.
+    // Also takes the Smart Shutdown timer wake (ClockApp::SLEEPER_ULP): same
+    // path, plus a PMU power-off once the deadline has passed on battery.
     //
     // Call early in app_main, after releaseSleepPins() and bsp_i2c_init() but
     // before the display is started. Does not return when it takes the fast

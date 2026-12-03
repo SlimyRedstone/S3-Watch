@@ -46,6 +46,7 @@
 #include "freertos/event_groups.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
@@ -379,7 +380,11 @@ void evaluate()
     if (keep_on() || s_users > 0) {
         s_idle_armed = false;
         // After a failed pass, only a new request (s_retry) starts another one.
-        if (!s_radio && (s_status != WifiStatus::FAILED || s_retry.exchange(false))) radio_start();
+        if (!s_radio && (s_status != WifiStatus::FAILED || s_retry.exchange(false))) {
+            Settings::radioLock();                    // not during a Bluetooth start / stop
+            radio_start();
+            Settings::radioUnlock();
+        }
         return;
     }
     // Standby (disabled_on_boot) and nobody needs it: radio off after a grace
@@ -495,7 +500,31 @@ void kick()
     post_eval();
 }
 
+// Settings::radioLock(). Function-local static: created on first use, from
+// whichever task gets there first (C++ guarded init).
+SemaphoreHandle_t radio_sem()
+{
+    static StaticSemaphore_t buf;
+    static SemaphoreHandle_t sem = [] {
+        SemaphoreHandle_t s = xSemaphoreCreateBinaryStatic(&buf);
+        xSemaphoreGive(s);                            // created taken: start free
+        return s;
+    }();
+    return sem;
+}
+
 } // namespace
+
+bool Settings::radioLock(uint32_t timeout_ms)
+{
+    const TickType_t wait = (timeout_ms == UINT32_MAX) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
+    return xSemaphoreTake(radio_sem(), wait) == pdTRUE;
+}
+
+void Settings::radioUnlock()
+{
+    xSemaphoreGive(radio_sem());
+}
 
 // ---------------------------------------------------------------------------
 // settings.wifi.ssid / settings.wifi.pass

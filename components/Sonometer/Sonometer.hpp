@@ -73,6 +73,9 @@ static_assert(SOUND_UPDATE_RATE_HZ > 0 && SOUND_UPDATE_RATE_HZ <= 1000, "SOUND_U
                                                         // was 20 (50/s): more redraws than the LVGL core can render, see fft_render()
 #define FFT_GRAPH_COLOR_HEX         0xFFFFFF
 #define FFT_GRAPH_GAP_FROM_PX       4                   // bars at least this wide get a 1 px gap on their right
+#define FFT_GRAPH_DIRTY_CHUNKS      12                  // redraw rectangles per spectrum: one per group of pixel columns, each
+                                                        // with its own height range. LVGL keeps 32 dirty areas per frame
+                                                        // (peak marks and labels need some), then redraws the whole screen
 #define FFT_GRAPH_DB_MIN            0                   // dB SPL per bin, bottom of the chart, when the UI has no fft_sens_slider
 #define FFT_GRAPH_DB_MAX            100                 // dB SPL per bin, top of the chart, when the UI has no fft_sens_slider
 #define FFT_GRAPH_F_MIN             20                  // Hz, left end, when the UI has no fft_frequency_scale

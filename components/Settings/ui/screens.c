@@ -268,6 +268,7 @@ void Settings_create_screen_main() {
                 create_switch(section, LV_SYMBOL_EYE_CLOSE, "Dim screen on light sleep", get_dim_screen_value());
                 create_switch(section, LV_SYMBOL_POWER, "User button wake-up", get_user_wake_up_button_value());
                 create_switch(section, LV_SYMBOL_POWER, "Disable sleep when charging", get_sleep_charge_button_value());
+                create_switch(section, LV_SYMBOL_EYE_CLOSE, "Smart Shutdown", get_smart_shutdown_value()); // Shuts down the watch after 4h if not used at all, to save up some battery
                 create_slider(section, LV_SYMBOL_SETTINGS, "Brightness (Light Sleep)", 1, 255, 80);
                 create_slider(section, LV_SYMBOL_SETTINGS, "Time before light sleep", 5, 30, 15);
                 create_slider(section, LV_SYMBOL_SETTINGS, "Time before deep sleep", 10, 60, 30);
@@ -363,7 +364,7 @@ void Settings_create_screen_main() {
                 create_text(section, NULL, "About", LV_MENU_ITEM_BUILDER_VARIANT_1);
                 create_text(section, NULL, get_version_value("Current: ", NULL), LV_MENU_ITEM_BUILDER_VARIANT_1);
                 create_text(section, NULL, "Created by SlimyRedstone", LV_MENU_ITEM_BUILDER_VARIANT_1);
-                // create_button(section, "Test", action_button_pressed, BUTTON_TEST);
+                create_button(section, "Test", action_button_pressed, BUTTON_TEST);
             }
             //  Developer Sub-Menu
             {
@@ -372,6 +373,8 @@ void Settings_create_screen_main() {
                 section = lv_menu_section_create( sub_dev_page );
                 create_text(section, LV_SYMBOL_USB, "Developer Options", LV_MENU_ITEM_BUILDER_VARIANT_1);
                 create_switch(section, LV_SYMBOL_WARNING, "Enable Performance counter", get_developer_performance_value());
+                create_switch(section, LV_SYMBOL_REFRESH, "Enable Full Refresh", get_full_refresh_value());
+                create_button(section, "Reboot Watch", &settings_reboot, 0);
             }
         }
     }

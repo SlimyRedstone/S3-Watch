@@ -533,12 +533,14 @@ static void params_changed(void) {
 @brief run(): file (or the last opening's values, or the UI defaults) -> Options tab, file rewritten when it differs
 */
 static void params_setup(void) {
-    Settings::ensureLoaded();                                               // the SD card is mounted by Settings
+    // Settings mounts the card in the background at boot: opened right after a cold power-on, wait for it
+    // (up to Settings::SD_WAIT_MS) instead of taking the defaults and later writing them over the file.
+    const bool sd = Settings::waitSdCard();
     sono_params_t p = s_params_valid ? s_params : params_from_widgets();
     bool complete = false;
     // a change that could not be saved (card pulled out) is newer than the file: keep it, save it again
-    const bool loaded = !s_params_dirty && Settings::isSdMounted() && params_load(p, complete);
-    if (!Settings::isSdMounted()) ESP_LOGW(TAG, "No SD card: options kept until the watch restarts");
+    const bool loaded = !s_params_dirty && sd && params_load(p, complete);
+    if (!sd) ESP_LOGW(TAG, "No SD card: options kept until the watch restarts");
 
     params_to_widgets(p);
     s_params = params_from_widgets();                                       // nearest dropdown options, clamped sliders
@@ -649,20 +651,30 @@ static bool fft_image_setup(int32_t w, int32_t h) {
 @note Incremental: s_fft_top is the first lit row of each pixel column as drawn now, only the rows between a column's old
       and new top are written. Rewriting the whole plane cost about 96 KB of PSRAM writes per spectrum (384 x 252 plot),
       on the LVGL core, and evicted the shared data cache the renderer reads fonts and images through
-@param dirty when not null, receives the changed rectangle, in image coordinates
-@return true if any pixel changed
+@note Changed pixels are boxed per group of FFT_GRAPH_DIRTY_CHUNKS pixel columns, not in one box: with tall bass bars and
+      short treble bars, one box spanned from the tallest moving top to the lowest one over the whole width, so nearly
+      the whole plot (bands, translucent background, masked PSRAM image) was redrawn per spectrum, CPU ~99 %.
+      Neighbouring bars have close heights, so each group's box stays thin
+@param dirty when not null, receives up to FFT_GRAPH_DIRTY_CHUNKS changed rectangles, in image coordinates
+@return number of changed rectangles, 0 if no pixel changed
 */
-static bool fft_render(lv_area_t *dirty) {
+static uint32_t fft_render(lv_area_t *dirty) {
     const int32_t w = s_fft_img_w;
     const int32_t h = s_fft_img_h;
     const int32_t cols = (int32_t)s_fft_view_cols;
-    if (s_fft_img_buf == nullptr || s_fft_top == nullptr || cols <= 0 || cols > w) return false;
+    if (s_fft_img_buf == nullptr || s_fft_top == nullptr || cols <= 0 || cols > w) return 0;
 
     const float db_lo = (float)s_fft_db_min;
     const float db_span = std::max((float)(s_fft_db_max - s_fft_db_min), 1.0f);   // min >= max: 1 dB range
     const bool gaps = w / cols >= FFT_GRAPH_GAP_FROM_PX;
     uint8_t *mask = s_fft_img_buf + (size_t)w * (size_t)h * 2;
-    int32_t dx1 = w, dx2 = -1, dy1 = h, dy2 = -1;
+    lv_area_t box[FFT_GRAPH_DIRTY_CHUNKS];                                   // x2 < 0: group unchanged
+    for (lv_area_t &b : box) {
+        b.x1 = w;
+        b.x2 = -1;
+        b.y1 = h;
+        b.y2 = -1;
+    }
     for (int32_t c = 0; c < cols; c++) {
         const int32_t x0 = c * w / cols;
         const int32_t x1 = (c + 1) * w / cols;
@@ -678,20 +690,20 @@ static bool fft_render(lv_area_t *dirty) {
             uint8_t *p = mask + (size_t)y0 * (size_t)w + (size_t)x;
             for (int32_t y = y0; y < y1; y++, p += w) *p = v;
             s_fft_top[x] = top;
-            dx1 = std::min(dx1, x);
-            dx2 = std::max(dx2, x);
-            dy1 = std::min(dy1, y0);
-            dy2 = std::max(dy2, y1 - 1);
+            lv_area_t &b = box[(size_t)x * FFT_GRAPH_DIRTY_CHUNKS / (size_t)w];
+            b.x1 = std::min(b.x1, x);
+            b.x2 = std::max(b.x2, x);
+            b.y1 = std::min(b.y1, y0);
+            b.y2 = std::max(b.y2, y1 - 1);
         }
     }
-    if (dx2 < 0) return false;
-    if (dirty != nullptr) {
-        dirty->x1 = dx1;
-        dirty->y1 = dy1;
-        dirty->x2 = dx2;
-        dirty->y2 = dy2;
+    uint32_t n = 0;
+    for (const lv_area_t &b : box) {
+        if (b.x2 < 0) continue;
+        if (dirty != nullptr) dirty[n] = b;
+        n++;
     }
-    return true;
+    return n;
 }
 
 /*
@@ -979,13 +991,16 @@ static void fft_timer_cb(lv_timer_t *timer) {
     xSemaphoreGive(fft_mux);
     if (!fresh) return;
 
-    // redraw only the rectangle the bars changed in, not the whole plot
-    lv_area_t dirty;
-    if (fft_render(&dirty)) {
+    // redraw only the rectangles the bars changed in (one per column group), not the whole plot
+    lv_area_t dirty[FFT_GRAPH_DIRTY_CHUNKS];
+    const uint32_t n_dirty = fft_render(dirty);
+    if (n_dirty > 0) {
         lv_area_t plot;
         fft_plot_area(chart, &plot);
-        lv_area_move(&dirty, plot.x1, plot.y1);                            // image -> screen coordinates
-        lv_obj_invalidate_area(chart, &dirty);
+        for (uint32_t i = 0; i < n_dirty; i++) {
+            lv_area_move(&dirty[i], plot.x1, plot.y1);                     // image -> screen coordinates
+            lv_obj_invalidate_area(chart, &dirty[i]);
+        }
     }
 
     // peak list: slower than the bars, so the values stay readable

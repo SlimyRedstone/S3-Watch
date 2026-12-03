@@ -714,6 +714,11 @@ namespace {
 		// Wake source 2 = ULP (after it counts a full step batch).
 		esp_sleep_enable_ulp_wakeup();
 
+		// Wake source 3 = Smart Shutdown timer (Settings > Display), when on.
+		// handleUlpWakeAndSleep() takes that wake.
+		esp_brookesia::apps::ClockApp::smartShutdownArm(
+				esp_brookesia::apps::ClockApp::SLEEPER_ULP);
+
 		// Keep RTC peripheral domain alive — ULP needs it.
 		esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
 
@@ -1131,7 +1136,9 @@ namespace esp_brookesia::apps {
 	}
 
 	bool Podometer::handleUlpWakeAndSleep() {
-		if (!wokeFromUlpBatch()) return false;
+		// ULP batch, or the Smart Shutdown timer armed in enter_deep_sleep_internal().
+		const bool ss_timer = ClockApp::wokeFromSmartShutdownTimer(ClockApp::SLEEPER_ULP);
+		if (!wokeFromUlpBatch() && !ss_timer) return false;
 
 		// The user may have hit the button in the moment between the ULP
 		// waking us and getting here. GPIO0 is active low: if it is down,
@@ -1153,8 +1160,13 @@ namespace esp_brookesia::apps {
 		load_persisted_steps();
 		absorb_ulp_batch();
 
-		ESP_UTILS_LOGI("ULP batch folded in, returning to sleep "
-									 "without waking the screen");
+		// Smart Shutdown: deadline passed, on battery -> PMU power-off, does
+		// not return. Steps are in NVS by now. Checked on ULP wakes too: the
+		// timer can land a little late or early.
+		ClockApp::smartShutdownIfDue();
+
+		ESP_UTILS_LOGI("%s, returning to sleep without waking the screen",
+			ss_timer ? "Smart Shutdown not due" : "ULP batch folded in");
 		enter_deep_sleep_internal();	// does not return
 		return true;
 	}
