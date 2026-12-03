@@ -1005,7 +1005,7 @@ void ClockApp::sleepMonitorTask(void *arg)
         // check / download / install: deep sleep would cut the transfer or
         // the flash write.
         if (Settings::sleep_locked || self->_flashlight_on || Settings::wifiInUse() ||
-            Settings::isFirmwareBusy()) continue;
+            Settings::isFirmwareBusy() || Settings::isTimeSyncBusy()) continue;
 
         // Settings > Display (persisted on SD as /sdcard/.settings.json).
         const auto &d = Settings::cfg.display;
@@ -1305,140 +1305,13 @@ void ClockApp::shiftPixels()
 }
 
 // ---------------------------------------------------------------------------
-// PCF85063A I2C RTC (Waveshare on-board, address 0x51)
-//
-// Register map (we read/write 0x04..0x0A as a block):
-//   0x04 Seconds  : bit7 = OS (oscillator stop -> RTC invalid), bits 6:0 BCD seconds
-//   0x05 Minutes  : BCD minutes
-//   0x06 Hours    : BCD hours (24h mode, default)
-//   0x07 Days     : BCD day-of-month
-//   0x08 Weekdays : 0..6
-//   0x09 Months   : BCD month (1..12)
-//   0x0A Years    : BCD year (0..99 => 2000..2099)
+// Time and RTC: Settings owns the PCF85063A (SettingsTime.cpp). The RTC holds
+// UTC; local time comes from settings.time.timezone (applied by
+// Settings::ensureLoaded(), before this app's init()).
 // ---------------------------------------------------------------------------
-
-static inline uint8_t bcd_to_bin(uint8_t v) { return (v & 0x0F) + ((v >> 4) & 0x0F) * 10; }
-static inline uint8_t bin_to_bcd(uint8_t v) { return ((v / 10) << 4) | (v % 10); }
-
-static bool rtc_open_dev(i2c_master_dev_handle_t &dev, uint8_t addr)
-{
-    i2c_master_bus_handle_t bus = bsp_i2c_get_handle();
-    if (bus == nullptr) {
-        return false;
-    }
-    i2c_device_config_t cfg = {};
-    cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
-    cfg.device_address  = addr;
-    cfg.scl_speed_hz    = 100000;
-    return i2c_master_bus_add_device(bus, &cfg, &dev) == ESP_OK;
-}
-
-bool ClockApp::readRtcTime(struct tm &out)
-{
-    i2c_master_dev_handle_t dev = nullptr;
-    if (!rtc_open_dev(dev, RTC_I2C_ADDR)) {
-        ESP_UTILS_LOGW("RTC: open device failed");
-        return false;
-    }
-
-    uint8_t reg = 0x04;
-    uint8_t buf[7] = {};
-    esp_err_t err = i2c_master_transmit_receive(dev, &reg, 1, buf, sizeof(buf), 100);
-    i2c_master_bus_rm_device(dev);
-
-    if (err != ESP_OK) {
-        ESP_UTILS_LOGW("RTC: I2C read err=%d", (int)err);
-        return false;
-    }
-
-    // OS bit (oscillator stop) = power was lost, time is invalid.
-    if (buf[0] & 0x80) {
-        ESP_UTILS_LOGW("RTC: oscillator-stop flag set, time invalid");
-        return false;
-    }
-
-    out = {};
-    out.tm_sec  = bcd_to_bin(buf[0] & 0x7F);
-    out.tm_min  = bcd_to_bin(buf[1] & 0x7F);
-    out.tm_hour = bcd_to_bin(buf[2] & 0x3F);
-    out.tm_mday = bcd_to_bin(buf[3] & 0x3F);
-    out.tm_wday = buf[4] & 0x07;
-    out.tm_mon  = bcd_to_bin(buf[5] & 0x1F) - 1;     // tm_mon 0..11
-    out.tm_year = bcd_to_bin(buf[6]) + 100;          // tm_year since 1900; PCF85063 2000+
-    out.tm_isdst = -1;
-
-    return true;
-}
-
-bool ClockApp::writeRtcTime(const struct tm &in)
-{
-    i2c_master_dev_handle_t dev = nullptr;
-    if (!rtc_open_dev(dev, RTC_I2C_ADDR)) {
-        return false;
-    }
-
-    // Block write: register + 7 bytes
-    uint8_t pkt[1 + 7];
-    pkt[0] = 0x04;
-    pkt[1] = bin_to_bcd((uint8_t)in.tm_sec)  & 0x7F; // clears OS bit
-    pkt[2] = bin_to_bcd((uint8_t)in.tm_min)  & 0x7F;
-    pkt[3] = bin_to_bcd((uint8_t)in.tm_hour) & 0x3F;
-    pkt[4] = bin_to_bcd((uint8_t)in.tm_mday) & 0x3F;
-    pkt[5] = (uint8_t)(in.tm_wday & 0x07);
-    pkt[6] = bin_to_bcd((uint8_t)(in.tm_mon + 1)) & 0x1F;
-    int year2k = in.tm_year - 100;
-    if (year2k < 0)  year2k = 0;
-    if (year2k > 99) year2k = 99;
-    pkt[7] = bin_to_bcd((uint8_t)year2k);
-
-    esp_err_t err = i2c_master_transmit(dev, pkt, sizeof(pkt), 100);
-    i2c_master_bus_rm_device(dev);
-
-    if (err != ESP_OK) {
-        ESP_UTILS_LOGW("RTC: I2C write err=%d", (int)err);
-        return false;
-    }
-    return true;
-}
-
 bool ClockApp::syncTimeFromRtc()
 {
-    struct tm rtc_time;
-    if (!readRtcTime(rtc_time)) {
-        // RTC dead or never set. Seed it with the firmware compile time so
-        // the clock at least shows a sane value, then write back to RTC.
-        ESP_UTILS_LOGW("RTC: invalid -> seeding from build time");
-        struct tm seed = {};
-        char mon_str[4] = {};
-        int day = 0, year = 0, hh = 0, mm = 0, ss = 0;
-        // __DATE__ format: "Mmm dd yyyy"
-        sscanf(__DATE__, "%3s %d %d", mon_str, &day, &year);
-        sscanf(__TIME__, "%d:%d:%d", &hh, &mm, &ss);
-        const char *mons = "JanFebMarAprMayJunJulAugSepOctNovDec";
-        const char *p = strstr(mons, mon_str);
-        int mon = (p != nullptr) ? (int)((p - mons) / 3) : 0;
-        seed.tm_year = year - 1900;
-        seed.tm_mon  = mon;
-        seed.tm_mday = day;
-        seed.tm_hour = hh;
-        seed.tm_min  = mm;
-        seed.tm_sec  = ss;
-        seed.tm_isdst = -1;
-        rtc_time = seed;
-        writeRtcTime(seed); // best effort
-    }
-
-    time_t t = mktime(&rtc_time);
-    if (t < 0) {
-        return false;
-    }
-    struct timeval tv = { .tv_sec = t, .tv_usec = 0 };
-    settimeofday(&tv, nullptr);
-
-    ESP_UTILS_LOGI("RTC sync OK: %04d-%02d-%02d %02d:%02d:%02d",
-                   rtc_time.tm_year + 1900, rtc_time.tm_mon + 1, rtc_time.tm_mday,
-                   rtc_time.tm_hour, rtc_time.tm_min, rtc_time.tm_sec);
-    return true;
+    return Settings::timeFromRtc();
 }
 
 // ---------------------------------------------------------------------------
@@ -1714,16 +1587,13 @@ void ClockApp::applySettingsPanel()
     ti.tm_year  = _settings_values[6] + 100;
     ti.tm_isdst = -1;
 
-    // Push to the on-board RTC chip so it survives reboot / deep sleep.
-    if (writeRtcTime(ti)) {
-        ESP_UTILS_LOGI("RTC updated from panel");
-    }
-
-    // Push to system time so refreshTime() picks it up immediately.
-    time_t t = mktime(&ti);
-    if (t > 0) {
-        struct timeval tv = { .tv_sec = t, .tv_usec = 0 };
-        settimeofday(&tv, nullptr);
+    // Local wall time -> system time (refreshTime() picks it up at once) and
+    // the RTC (UTC), so it survives reboot / deep sleep / power off. The
+    // weekday field is recomputed from the date.
+    if (Settings::setLocalTime(ti)) {
+        ESP_UTILS_LOGI("Time and RTC updated from panel");
+    } else {
+        ESP_UTILS_LOGW("Time set from panel, RTC write failed");
     }
 
     refreshTime();

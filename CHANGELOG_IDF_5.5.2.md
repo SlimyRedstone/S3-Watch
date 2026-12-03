@@ -722,6 +722,29 @@ Log: `Init static rx buffer size: 2212`, `malloc buffer fail`, `Expected to init
   .bin if `gh` is installed.
 - Folder and base URL remembered in `dev/.release.local.json` (added to `.gitignore`).
 
+### Settings > Upgrade: "Update Time and RTC" (NTP), timezone, RTC in UTC (`SettingsTime.cpp`)
+- Button `BUTTON_UPDATE_TIME_RTC` -> `Settings::syncTimeNtp()`. Worker pthread (`time_sync`, 6 KB PSRAM stack):
+  confirmation box ("Update" / "Cancel", 60 s = cancel) -> `requestWifi()` + wait -> SNTP (`esp_netif_sntp`, one
+  server, 20 s timeout; it steps the system time) -> Wi-Fi released -> RTC written (UTC) at the start of the next
+  second -> box with the new local time, the correction, RTC status. Not while a firmware update check runs, and the
+  update check refuses while it runs (shared box). ClockApp does not sleep meanwhile (`isTimeSyncBusy()`).
+- New settings: `settings.time.timezone` and `settings.time.posix`, both POSIX TZ strings with DST rules (e.g.
+  `CET-1CEST,M3.5.0,M10.5.0/3`; POSIX sign: `UTC-1` = UTC+1), `""` = not set. Used: `posix` when set, else
+  `timezone`, else `UTC0`. Defaults: `timezone` `UTC0`, `posix` `""`. Both saved.
+  and `settings.time.ntp_server` (default `pool.ntp.org`). Invalid values: default, logged.
+- Time model changed: system time is UTC, local time = `localtime_r()` with `TZ`. `applyTimezone()` in
+  `ensureLoaded()`; the TZ string is also kept in RTC memory and restored at the top of `app_main`
+  (`restoreTimezone()`), so the Podometer's ULP wake path (no settings load) dates steps in local time.
+- RTC (PCF85063A) holds UTC. Its driver moved from ClockApp to Settings (`rtcRead()` / `rtcWrite()`, static I2C buffers
+  under a mutex: callers may run on a PSRAM stack). `timeFromRtc()` (boot, from `ClockApp::syncTimeFromRtc()`): UTC ->
+  epoch without TZ (days-from-civil, newlib has no `timegm()`); RTC invalid: build time (local) written back.
+  `setLocalTime()` (Set Clock panel): local -> `mktime()` -> system time + RTC; the weekday is recomputed from the date.
+- A watch set by hand before this firmware holds local time in its RTC: off by the UTC offset until one NTP sync or
+  Set Clock.
+- Message box moved from `SettingsUpgrade.cpp` to `SettingsDialog.cpp` (`dialog::show/message/progress/close/
+  waitChoice`), shared by both flows.
+- `ui/screens.h`: `BUTTON_CHECK_UPDATES = 1,,` (syntax error) -> `= 1,`.
+
 ## 5. What to do now
 
 1. `idf.py build` (full build, link untested by me).

@@ -31,6 +31,7 @@
  *       "espnow":    { "enabled" },
  *       "battery":   { "show_percentage" },
  *       "upgrade":   { "enabled", "src_url" },
+ *       "time":      { "timezone", "posix" (POSIX TZ strings, posix used when set), "ntp_server" },
  *       "developer": { "performance_counter" },
  *       "apps":      { "unloaded": ["Sonometer", "RemoteNow"] } } }
  */
@@ -42,9 +43,13 @@ struct cJSON;                                          // cJSON.h, only in the .
 #include "lvgl.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include <ctime>                                       // struct tm (time / RTC API)
 
 // Firmware update source, used when settings.upgrade.src_url is missing.
 #define SETTINGS_DEFAULT_UPDATE_URL "https://api.slimyredstone.net/code/s3-watch/version"
+// settings.time defaults (SettingsTime.cpp)
+#define SETTINGS_DEFAULT_TZ         "UTC0"            // POSIX TZ
+#define SETTINGS_DEFAULT_NTP_SERVER "pool.ntp.org"
 
 namespace esp_brookesia::apps {
 
@@ -107,6 +112,15 @@ public:
             bool enabled = false;                                       // UI only, no switch in the menu yet
             char src_url[192] = SETTINGS_DEFAULT_UPDATE_URL;            // version document, see fetchLatestVersion()
         } upgrade;
+        // Local time = system time (UTC) in this timezone; the RTC holds UTC.
+        // Both zone fields are POSIX TZ strings, DST rules included, e.g.
+        // "CET-1CEST,M3.5.0,M10.5.0/3", "UTC0". Used: posix when set, else
+        // timezone, else UTC0 (applyTimezone()). "" = not set.
+        struct Time {
+            char timezone[64]   = SETTINGS_DEFAULT_TZ;          // "timezone"
+            char posix[64]      = "";                           // "posix": wins over timezone when set
+            char ntp_server[64] = SETTINGS_DEFAULT_NTP_SERVER;  // "Update Time and RTC" button
+        } time;
         struct Developer { bool performance_counter = false; } developer;
         struct Apps {
             // Registered apps main.cpp does not create at boot (Settings > Apps).
@@ -218,7 +232,7 @@ public:
         uint16_t minor_num;
         uint16_t patch_num;
     };
-    static constexpr FirmwareVersion FW_VERSION = {0, 7, 1};    // installed firmware: bump on every release
+    static constexpr FirmwareVersion FW_VERSION = {0, 7, 2};    // installed firmware: bump on every release
     static FirmwareVersion getVersion() { return FW_VERSION; }
     static const char *getVersionText();                        // "v0.7.0"
 
@@ -243,6 +257,34 @@ public:
     // Update check, download or install running: ClockApp does not sleep
     // (deep sleep would cut the download or the flash write).
     static bool isFirmwareBusy();
+    // ---- Time, timezone, RTC (SettingsTime.cpp) ----
+    // System time is UTC; local time = localtime_r() with TZ =
+    // cfg.time.posix, or cfg.time.timezone if posix is empty. The PCF85063A
+    // RTC (coin-cell backed) holds UTC.
+    static constexpr uint8_t RTC_I2C_ADDR = 0x51;
+    // TZ = cfg.time.posix, else cfg.time.timezone, else UTC0 (setenv +
+    // tzset), kept in RTC memory for
+    // restoreTimezone(). Called by ensureLoaded().
+    static void applyTimezone();
+    // Top of app_main, after a deep sleep: the TZ of the previous boot, before
+    // anything calls localtime_r() (Podometer's ULP wake path never loads the
+    // settings). No-op on a cold boot.
+    static void restoreTimezone();
+    // RTC as UTC. rtcRead: false if unreachable or the oscillator stopped
+    // (backup power lost). rtcWrite: tm_wday must be set (gmtime_r does).
+    static bool rtcRead(struct tm &utc);
+    static bool rtcWrite(const struct tm &utc);
+    // Boot (ClockApp::init): system time from the RTC; RTC invalid: build
+    // time, written back.
+    static bool timeFromRtc();
+    // Set Clock panel: local wall time -> system time + RTC. False: RTC write failed.
+    static bool setLocalTime(const struct tm &local);
+    // "Update Time and RTC" button: confirmation box, then Wi-Fi + NTP
+    // (cfg.time.ntp_server) on a worker thread; system time and RTC set.
+    static void syncTimeNtp();
+    // NTP sync running (ClockApp: no sleep, the confirmation box waits).
+    static bool isTimeSyncBusy();
+
     // Station connected with an IP (= wifiStatus() == CONNECTED).
     static bool isWifiConnected();
     // SD card mounted (settings file, firmware downloads). False while the

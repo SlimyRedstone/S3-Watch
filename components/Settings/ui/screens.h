@@ -14,6 +14,7 @@ typedef enum {
 
 typedef enum {
     BUTTON_CHECK_UPDATES = 1,
+    BUTTON_UPDATE_TIME_RTC = 2,
     BUTTON_TEST=255,
 } buttons_t;
 

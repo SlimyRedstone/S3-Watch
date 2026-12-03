@@ -247,6 +247,10 @@ extern "C" {
                 ESP_UTILS_LOGI("Check updates button pressed");
                 Settings::checkForUpdates();
                 break;
+            case BUTTON_UPDATE_TIME_RTC:
+                ESP_UTILS_LOGI("Update time button pressed");
+                Settings::syncTimeNtp();                 // asks for confirmation first
+                break;
             case BUTTON_TEST:
                 ESP_UTILS_LOGI("Test button pressed");
                 Settings::vibrate();
@@ -362,6 +366,37 @@ static int json_int(cJSON *obj, const char *key, int def, int lo, int hi)
     if (r < lo) r = lo;
     if (r > hi) r = hi;
     return r;
+}
+
+// Non-empty, shorter than max_len, no spaces or control characters. extra:
+// the only punctuation allowed besides letters and digits (nullptr: any
+// printable ASCII, for a POSIX TZ string).
+static bool ascii_token(const char *s, size_t max_len, const char *extra)
+{
+    const size_t n = strlen(s);
+    if (n == 0 || n >= max_len) return false;
+    for (const char *p = s; *p != '\0'; p++) {
+        const unsigned char c = (unsigned char)*p;
+        if (c <= 0x20 || c >= 0x7F) return false;
+        const bool alnum = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        if (extra != nullptr && !alnum && strchr(extra, c) == nullptr) return false;
+    }
+    return true;
+}
+
+// time.timezone / time.posix: a POSIX TZ string, or "" (not set). Missing or
+// invalid: def.
+static void json_tz(cJSON *obj, const char *key, char *dst, size_t dst_len, const char *def)
+{
+    cJSON *v = cJSON_GetObjectItem(obj, key);
+    if (cJSON_IsString(v) && (v->valuestring[0] == '\0' || ascii_token(v->valuestring, dst_len, nullptr))) {
+        strlcpy(dst, v->valuestring, dst_len);
+        return;
+    }
+    if (v != nullptr) {
+        ESP_UTILS_LOGW("time.%s invalid (POSIX TZ, no spaces, < %u chars): \"%s\" used", key, (unsigned)dst_len, def);
+    }
+    strlcpy(dst, def, dst_len);
 }
 
 // strlcpy that never cuts a UTF-8 character in half (names may have accents).
@@ -587,6 +622,7 @@ bool Settings::ensureLoaded()
             ESP_UTILS_LOGW("No saved settings: defaults");
             wifiListFromJson(nullptr);
         }
+        applyTimezone();                            // before ClockApp::init() reads the RTC
         s_sync_hash = read_sync_hash();
         ESP_UTILS_LOGI("Settings source: %s (SD card: background)", (source != nullptr) ? source : "defaults");
 
@@ -761,6 +797,22 @@ bool Settings::loadFromText(const char *text)
         } else {
             strcpy(cfg.upgrade.src_url, d.upgrade.src_url);   // save() then writes the default into the file
         }
+        // Missing or invalid: default, written back by the next save().
+        // time.timezone and time.posix: POSIX TZ strings with their DST
+        // rules, e.g. "CET-1CEST,M3.5.0,M10.5.0/3" (UTC+1, UTC+2 from the last
+        // Sunday of March 02:00 to the last Sunday of October 03:00); newlib's
+        // localtime_r() applies the switch. "" = not set. Used: posix when
+        // set, else timezone (applyTimezone()).
+        cJSON *tm_obj = cJSON_GetObjectItem(root, "time");
+        json_tz(tm_obj, "timezone", cfg.time.timezone, sizeof(cfg.time.timezone), d.time.timezone);
+        json_tz(tm_obj, "posix",    cfg.time.posix,    sizeof(cfg.time.posix),    d.time.posix);
+        cJSON *ntp = cJSON_GetObjectItem(tm_obj, "ntp_server");
+        if (cJSON_IsString(ntp) && ascii_token(ntp->valuestring, sizeof(cfg.time.ntp_server), ".-:")) {
+            strcpy(cfg.time.ntp_server, ntp->valuestring);
+        } else {
+            if (ntp != nullptr) ESP_UTILS_LOGW("time.ntp_server invalid (host name or IP): %s", d.time.ntp_server);
+            strcpy(cfg.time.ntp_server, d.time.ntp_server);
+        }
         cJSON *dev = cJSON_GetObjectItem(root, "developer");
         if (cJSON_IsObject(dev))  cfg.developer.performance_counter =
                                       json_bool(dev, "performance_counter", d.developer.performance_counter);
@@ -814,6 +866,10 @@ char *Settings::buildJson()
     cJSON *up = cJSON_AddObjectToObject(root, "upgrade");
     cJSON_AddBoolToObject(up,   "enabled", cfg.upgrade.enabled);
     cJSON_AddStringToObject(up, "src_url", cfg.upgrade.src_url);
+    cJSON *tm_obj = cJSON_AddObjectToObject(root, "time");
+    cJSON_AddStringToObject(tm_obj, "timezone",   cfg.time.timezone);
+    cJSON_AddStringToObject(tm_obj, "posix",      cfg.time.posix);
+    cJSON_AddStringToObject(tm_obj, "ntp_server", cfg.time.ntp_server);
     cJSON_AddBoolToObject(cJSON_AddObjectToObject(root, "developer"), "performance_counter",
                           cfg.developer.performance_counter);
     appsToJson(cJSON_AddObjectToObject(root, "apps"));

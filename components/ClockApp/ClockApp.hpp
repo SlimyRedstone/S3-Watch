@@ -15,8 +15,9 @@
  *
  * Notes on deep sleep:
  *   - Chip fully resets. main.cpp re-runs and ClockApp auto-starts again.
- *   - System time (TZ + offset since epoch) is restored from the on-board
- *     PCF85063A I2C RTC (0x51) at boot via syncTimeFromRtc().
+ *   - System time (UTC) is restored from the on-board PCF85063A RTC at boot
+ *     via syncTimeFromRtc() -> Settings::timeFromRtc(); local time uses
+ *     settings.time.timezone.
  */
 #pragma once
 
@@ -68,9 +69,6 @@ public:
     // Touch controller interrupt line. BSP_LCD_TOUCH_INT on Waveshare AMOLED 2.06.
     // Active LOW. Not RTC-capable on S3 -> works only for light sleep wake.
     static constexpr gpio_num_t TOUCH_INT_GPIO = GPIO_NUM_38;
-
-    // PCF85063A I2C address (battery-backed RTC on the Waveshare board).
-    static constexpr uint8_t RTC_I2C_ADDR = 0x51;
 
     // AXP2101 PMIC I2C address. Battery percent is read via XPowersLib.
     static constexpr uint8_t PMU_I2C_ADDR = 0x34;
@@ -219,9 +217,7 @@ private:
     bool isLauncherVisible() const;
     void bringToForeground();
 
-    // RTC (PCF85063A on I2C 0x51)
-    bool readRtcTime(struct tm &out);
-    bool writeRtcTime(const struct tm &in);
+    // System time from the RTC (Settings::timeFromRtc(): PCF85063A, UTC).
     bool syncTimeFromRtc();
 
     // Pull-down "Set Clock" panel (swipe down from top inside ClockApp).

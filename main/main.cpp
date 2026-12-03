@@ -144,6 +144,9 @@ extern "C" void app_main(void) {
 	ESP_UTILS_LOGI("Display ESP-Brookesia phone demo");
 
 	esp_brookesia::apps::Podometer::releaseSleepPins();
+	// Deep-sleep wake: the timezone of the previous boot, before the Podometer's
+	// ULP path (no settings load) dates its steps with localtime_r().
+	esp_brookesia::apps::Settings::restoreTimezone();
 
 	// I2C bus (touch, PMU, IMU, RTC): interrupt on the UI core.
 	run_on_core(1, []() { bsp_i2c_init(); });

@@ -33,6 +33,7 @@
  * boxes are created under the LVGL lock from that thread.
  */
 #include "Settings.hpp"
+#include "SettingsDialog.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -84,99 +85,25 @@ constexpr const char *TEMP_DIR        = BSP_SD_MOUNT_POINT "/.temp";
 std::atomic<bool> s_busy{false};
 
 // ---------------------------------------------------------------------------
-// Message box (one at a time). All access under the LVGL lock.
+// Message box: shared with the NTP time sync (SettingsDialog.cpp).
 // ---------------------------------------------------------------------------
-enum : unsigned {
-    BOX_CLOSE   = 1u << 0,                            // header close button
-    BOX_BAR     = 1u << 1,                            // progress bar below the text
-    BOX_CONFIRM = 1u << 2,                            // footer "Install" / "Cancel"
-};
-enum : int { CHOICE_NONE, CHOICE_INSTALL, CHOICE_CANCEL };
+using dialog::BOX_BAR;
+using dialog::BOX_CLOSE;
+using dialog::BOX_CONFIRM;
 
-lv_obj_t *s_box  = nullptr;                           // nullptr once the user closed it
-lv_obj_t *s_text = nullptr;                           // its text label
-lv_obj_t *s_bar  = nullptr;                           // its progress bar (BOX_BAR)
-std::atomic<int> s_choice{CHOICE_NONE};               // confirmation answer, read by the worker
-
-void box_deleted_cb(lv_event_t *e)
-{
-    if (lv_event_get_target_obj(e) == s_box) {
-        s_box  = nullptr;
-        s_text = nullptr;
-        s_bar  = nullptr;
-        int none = CHOICE_NONE;
-        s_choice.compare_exchange_strong(none, CHOICE_CANCEL);   // closed without an answer = cancel
-    }
-}
-
-// The box is not deleted here (inside its own event): the worker replaces it.
-void confirm_cb(lv_event_t *e)
-{
-    int none = CHOICE_NONE;
-    s_choice.compare_exchange_strong(none, (int)(intptr_t)lv_event_get_user_data(e));
-}
-
-// Replaces the current message box. Callable from any task (takes the lock;
-// the lvgl_port mutex is recursive, so also fine from the LVGL task).
-// false: not shown (lock timeout, memory).
 bool ui_box(const char *title, const char *text, unsigned flags)
 {
-    ESP_UTILS_LOGI("%s: %s", title, text);
-    if (!bsp_display_lock(2000)) {
-        ESP_UTILS_LOGW("LVGL lock timeout, message not shown");
-        return false;
-    }
-    if (s_box != nullptr) {
-        lv_msgbox_close(s_box);                       // LV_EVENT_DELETE clears s_box / s_text / s_bar
-    }
-    s_choice = CHOICE_NONE;                           // after the close, which may have set CANCEL
-    lv_obj_t *box = lv_msgbox_create(nullptr);        // modal, on the top layer
-    if (box != nullptr) {
-        lv_obj_set_width(box, lv_pct(86));
-        lv_msgbox_add_title(box, title);
-        s_text = lv_msgbox_add_text(box, text);
-        if (flags & BOX_BAR) {
-            s_bar = lv_bar_create(lv_msgbox_get_content(box));   // content is a flex column: below the text
-            if (s_bar != nullptr) {
-                lv_obj_set_size(s_bar, lv_pct(100), 16);
-                lv_bar_set_range(s_bar, 0, 100);
-                lv_bar_set_value(s_bar, 0, LV_ANIM_OFF);
-            }
-        }
-        if (flags & BOX_CONFIRM) {
-            lv_obj_t *b = lv_msgbox_add_footer_button(box, "Install");
-            if (b != nullptr) lv_obj_add_event_cb(b, confirm_cb, LV_EVENT_CLICKED, (void *)(intptr_t)CHOICE_INSTALL);
-            b = lv_msgbox_add_footer_button(box, "Cancel");
-            if (b != nullptr) lv_obj_add_event_cb(b, confirm_cb, LV_EVENT_CLICKED, (void *)(intptr_t)CHOICE_CANCEL);
-        }
-        if (flags & BOX_CLOSE) lv_msgbox_add_close_button(box);
-        lv_obj_add_event_cb(box, box_deleted_cb, LV_EVENT_DELETE, nullptr);
-        s_box = box;
-    }
-    bsp_display_unlock();
-    return box != nullptr;
+    return dialog::show(title, text, flags, "Install");     // only the install prompt has BOX_CONFIRM
 }
 
 void ui_message(const char *title, const char *text)
 {
-    ui_box(title, text, BOX_CLOSE);
+    dialog::message(title, text);
 }
 
-// Text and bar of the current box, if the user has not closed it.
-// percent < 0: size unknown, bar hidden.
 void ui_progress(const char *text, int percent)
 {
-    if (!bsp_display_lock(500)) return;
-    if (s_text != nullptr) lv_label_set_text(s_text, text);
-    if (s_bar != nullptr) {
-        if (percent < 0) {
-            lv_obj_add_flag(s_bar, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_remove_flag(s_bar, LV_OBJ_FLAG_HIDDEN);
-            lv_bar_set_value(s_bar, percent, LV_ANIM_OFF);
-        }
-    }
-    bsp_display_unlock();
+    dialog::progress(text, percent);
 }
 
 int percent_of(int64_t done, int64_t total)
@@ -720,14 +647,11 @@ bool run_update(bool &wifi_held)
              "Do NOT switch the watch off during the installation.\n"
              "Recommended: keep it plugged in. %s",
              info.tag, Settings::getVersionText(), power);
-    int choice = CHOICE_CANCEL;
+    int choice = dialog::CHOICE_CANCEL;
     if (ui_box("Install update?", text, BOX_CONFIRM | BOX_CLOSE)) {
-        const int64_t deadline = esp_timer_get_time() + CONFIRM_TIMEOUT_US;
-        while ((choice = s_choice.load()) == CHOICE_NONE && esp_timer_get_time() < deadline) {
-            vTaskDelay(pdMS_TO_TICKS(100));
-        }
+        choice = dialog::waitChoice(CONFIRM_TIMEOUT_US);
     }
-    if (choice != CHOICE_INSTALL) {
+    if (choice != dialog::CHOICE_OK) {
         snprintf(text, sizeof(text),
                  "Nothing was installed.\n\n"
                  "%s stays on the SD card (.temp/%s): the next check installs it without downloading it again.",
@@ -900,6 +824,10 @@ bool Settings::fetchLatestVersion(UpdateInfo &out, char *err, size_t err_len)
 
 void Settings::checkForUpdates()
 {
+    if (isTimeSyncBusy()) {                           // one message box for both
+        ui_message("Firmware update", "The time update is running: try again when it ends.");
+        return;
+    }
     if (s_busy.exchange(true)) {
         ESP_UTILS_LOGW("Update check already running");
         return;

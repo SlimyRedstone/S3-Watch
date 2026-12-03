@@ -319,6 +319,8 @@ void Settings_create_screen_main() {
                 section = lv_menu_section_create( sub_upgrade_page );
                 create_text(section, LV_SYMBOL_FILE, "Upgrades", LV_MENU_ITEM_BUILDER_VARIANT_1);
                 create_button(section, "Check for updates", action_button_pressed, BUTTON_CHECK_UPDATES);
+                create_h_separator(section);
+                create_button(section, "Update Time and RTC", action_button_pressed, BUTTON_UPDATE_TIME_RTC);
             }
 
             //  Battery Sub-Menu
