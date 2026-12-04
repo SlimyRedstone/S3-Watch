@@ -187,8 +187,7 @@ bool ClockApp::run()
     // 1s tick: clock + idle check.
     _tick = lv_timer_create(&ClockApp::onTickTimer, 1000, this);
 
-    // 50ms wake button poll. Stays ACTIVE-state independent.
-    configureButton();
+    resyncButton(false);
     _wake_poll = lv_timer_create(&ClockApp::onWakeTimer, 50, this);
 
     _state = State::ACTIVE;
@@ -392,8 +391,8 @@ void ClockApp::enterLightSleep()
         setBacklight(false);
     }
 
-    // Wake sources, both active LOW: touch INT (GPIO38) always, the user
-    // button (GPIO0) only when enabled in Settings.
+    // Wake sources, active low: touch INT always, user button if enabled in Settings.
+    UserButton::suspend();
     gpio_wakeup_enable(TOUCH_INT_GPIO, GPIO_INTR_LOW_LEVEL);
     if (d.user_button_wake_up) {
         gpio_wakeup_enable(BTN_WAKE_GPIO, GPIO_INTR_LOW_LEVEL);
@@ -432,6 +431,7 @@ void ClockApp::enterLightSleep()
         timed_out = (cause == ESP_SLEEP_WAKEUP_TIMER);
         esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
     }
+    UserButton::resume();
     Settings::batterySleepEnd();
 
     if (timed_out) {
@@ -467,7 +467,7 @@ bool ClockApp::waitForInput(uint32_t timeout_ms)
     while (esp_timer_get_time() < deadline) {
         vTaskDelay(pdMS_TO_TICKS(100));
         if (_stop_sleep_task) return true;
-        if (Settings::cfg.display.user_button_wake_up && gpio_get_level(BTN_WAKE_GPIO) == 0) {
+        if (Settings::cfg.display.user_button_wake_up && UserButton::isPressed()) {
             return true;
         }
         uint32_t idle = last_idle;
@@ -694,6 +694,7 @@ void ClockApp::enterDeepSleep()
 {
     ESP_UTILS_LOGI("Enter DEEP SLEEP");
 
+    UserButton::suspend();   // GPIO0 goes to the RTC wake-up logic
     setBacklight(false);
 
     // Battery statistics -> NVS, with the gauge % and time: deep sleep and
@@ -937,18 +938,8 @@ void ClockApp::onWakeFromLightSleepAsync(void *p)
         return;
     }
 
-    // Wake event itself was the user input. Resync wake_poll edge detectors to
-    // the current pin states so the still-held button / finger doesn't look
-    // like a fresh press and immediately re-toggle AOD.
-    self->_btn_last_level  = gpio_get_level(BTN_WAKE_GPIO);
-    self->_btn_prev_stable = self->_btn_last_level;
-    self->_btn_stable_cnt  = 0;
-    // A button still held from the wake press: its release is not a click,
-    // but holding it on still reaches the flashlight.
-    self->_btn_down_us     = (self->_btn_last_level == 0) ? esp_timer_get_time() : 0;
-    self->_btn_long_ok     = (self->_btn_down_us != 0);
-    self->_btn_short_ok    = false;
-    self->_btn_click_up_us = 0;
+    // The wake press / touch is no fresh input (no AOD re-toggle).
+    self->resyncButton(true);
 
     auto *ctx = self->getSystemContext();
     if (ctx != nullptr) {
@@ -1059,60 +1050,9 @@ void ClockApp::onWakeTimer(lv_timer_t *t)
         return;
     }
 
-    // ---- 1. Button poll with debounce ----
-    int level = gpio_get_level(BTN_WAKE_GPIO);
-    if (level == self->_btn_last_level) {
-        if (self->_btn_stable_cnt < 4) {
-            self->_btn_stable_cnt++;
-        }
-    } else {
-        self->_btn_stable_cnt = 0;
-        self->_btn_last_level = level;
-    }
-    int stable_level = (self->_btn_stable_cnt >= 2) ? self->_btn_last_level : self->_btn_prev_stable;
-    const bool button_down = (self->_btn_prev_stable == 1 && stable_level == 0);
-    const bool button_up   = (self->_btn_prev_stable == 0 && stable_level == 1);
-    self->_btn_prev_stable = stable_level;
+    const bool button_click = self->pollButton();
 
-    // Click = released within FLASHLIGHT_LONG_PRESS_US. It waits
-    // DOUBLE_CLICK_GAP_US after the release: a second press in that time is a
-    // double click = flashlight on (at the second press), otherwise the single
-    // click runs. Held FLASHLIGHT_LONG_PRESS_US = flashlight on, without waiting
-    // for the release. While the flashlight is on, a press only turns it off
-    // (no click on its release).
-    bool button_click = false;
-    const int64_t now_us = esp_timer_get_time();
-    if (self->_btn_click_up_us != 0 && now_us - self->_btn_click_up_us > DOUBLE_CLICK_GAP_US) {
-        self->_btn_click_up_us = 0;
-        button_click = true;                                  // no second press in time: single click
-    }
-    if (button_down) {
-        self->_btn_down_us  = now_us;
-        self->_btn_long_ok  = true;
-        self->_btn_short_ok = true;
-        if (self->_flashlight_on) {
-            self->flashlightOff();
-            self->_btn_long_ok  = false;
-            self->_btn_short_ok = false;
-        } else if (self->_btn_click_up_us != 0) {
-            self->flashlightOn();                             // double click (gap checked above)
-            self->_btn_long_ok  = false;
-            self->_btn_short_ok = false;
-        }
-        self->_btn_click_up_us = 0;
-    } else if (button_up) {
-        if (self->_btn_down_us != 0 && self->_btn_short_ok) {
-            self->_btn_click_up_us = now_us;                  // click: wait for a possible second press
-        }
-        self->_btn_down_us = 0;
-    } else if (stable_level == 0 && self->_btn_down_us != 0 && self->_btn_long_ok &&
-               now_us - self->_btn_down_us >= FLASHLIGHT_LONG_PRESS_US) {
-        self->_btn_long_ok  = false;
-        self->_btn_short_ok = false;
-        self->flashlightOn();
-    }
-
-    // ---- 2. Touch indev poll (rising edge) ----
+    // ---- Touch indev poll (rising edge) ----
     bool touch_press = false;
     auto *ctx = self->getSystemContext();
     if (ctx != nullptr) {
@@ -1129,7 +1069,7 @@ void ClockApp::onWakeTimer(lv_timer_t *t)
         touch_press = false;   // the overlay takes the touches; no wake / re-foreground under it
     }
 
-    // ---- 3. AXP2101 power key (PEKEY): software-timed long press ----
+    // ---- AXP2101 power key (PEKEY): software-timed long press ----
     // Poll PMU IRQ status every ~200 ms (every 4th 50 ms tick).
     if (s_pmu_inited) {
         if (++self->_pmu_poll_div >= 4) {
@@ -1193,21 +1133,57 @@ void ClockApp::onWakeTimer(lv_timer_t *t)
 // Helpers
 // ---------------------------------------------------------------------------
 
-void ClockApp::configureButton()
+void ClockApp::resyncButton(bool hold_ok)
 {
-    gpio_config_t cfg = {};
-    cfg.pin_bit_mask = 1ULL << BTN_WAKE_GPIO;
-    cfg.mode         = GPIO_MODE_INPUT;
-    cfg.pull_up_en   = GPIO_PULLUP_ENABLE;
-    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    cfg.intr_type    = GPIO_INTR_DISABLE;
-    gpio_config(&cfg);
-    _btn_last_level  = gpio_get_level(BTN_WAKE_GPIO);
-    _btn_prev_stable = _btn_last_level;
-    _btn_down_us     = 0;   // a button already held at start is neither a click nor a long press
-    _btn_long_ok     = false;
+    _btn_presses     = UserButton::pressCount();
+    _btn_was_down    = UserButton::isPressed();
+    _btn_down_us     = (hold_ok && _btn_was_down) ? esp_timer_get_time() : 0;
+    _btn_long_ok     = (_btn_down_us != 0);
     _btn_short_ok    = false;
     _btn_click_up_us = 0;
+}
+
+bool ClockApp::pollButton()
+{
+    if (UserButton::isClaimed() && !_flashlight_on) {   // another app owns it
+        resyncButton(false);
+        return false;
+    }
+    const uint32_t presses = UserButton::pressCount();
+    const bool pressed     = UserButton::isPressed();
+    const bool button_down = (presses != _btn_presses);           // also a tap between two polls
+    const bool button_up   = (_btn_was_down || button_down) && !pressed;
+    _btn_presses  = presses;
+    _btn_was_down = pressed;
+
+    bool click = false;
+    const int64_t now_us = esp_timer_get_time();
+    if (_btn_click_up_us != 0 && now_us - _btn_click_up_us > DOUBLE_CLICK_GAP_US) {
+        _btn_click_up_us = 0;
+        click = true;
+    }
+    if (button_down) {
+        _btn_down_us  = now_us;
+        _btn_long_ok  = true;
+        _btn_short_ok = true;
+        if (_flashlight_on) {
+            flashlightOff();
+            _btn_long_ok = _btn_short_ok = false;
+        } else if (_btn_click_up_us != 0) {
+            flashlightOn();                                         // double click
+            _btn_long_ok = _btn_short_ok = false;
+        }
+        _btn_click_up_us = 0;
+    }
+    if (button_up) {
+        if (_btn_down_us != 0 && _btn_short_ok) _btn_click_up_us = now_us;
+        _btn_down_us = 0;
+    } else if (pressed && _btn_down_us != 0 && _btn_long_ok &&
+               now_us - _btn_down_us >= FLASHLIGHT_LONG_PRESS_US) {
+        _btn_long_ok = _btn_short_ok = false;
+        flashlightOn();
+    }
+    return click;
 }
 
 bool ClockApp::isForeground() const

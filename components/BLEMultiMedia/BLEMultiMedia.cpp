@@ -1,5 +1,6 @@
 #include "BLEMultiMedia.hpp"
 #include "Settings.hpp"
+#include "UserButton.hpp"
 
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
@@ -31,6 +32,7 @@ extern "C" {
     #define HID_CC_VOLUME_UP    0x00E9
     #define HID_CC_VOLUME_DOWN  0x00EA
     #define HID_CC_MUTE         0x00E2
+    #define HID_CC_SHUTTER      0x0065
 
     char label_connected[64] = "Status:\nUnknown";
     char connection_dropmenu_items[256] = "";
@@ -84,6 +86,14 @@ namespace esp_brookesia::apps {
 
 static constexpr char APP_NAME[] = "BLEMultiMedia";
 
+// User button press = camera shutter (button task).
+static void on_button(UserButton::Event event, void *)
+{
+    if (event != UserButton::Event::PRESS) return;
+    ble_mouse_send_consumer(HID_CC_SHUTTER);
+    ble_mouse_send_consumer(0);
+}
+
 BLEMultiMedia *BLEMultiMedia::_instance = nullptr;
 
 BLEMultiMedia *BLEMultiMedia::requestInstance(bool use_status_bar, bool use_navigation_bar)
@@ -105,6 +115,8 @@ bool BLEMultiMedia::run() {
     Settings::sleep_locked = true;
     
     BLEMultiMedia_ui_init();   // EEZ Studio entry. Builds widgets on the active screen.
+
+    UserButton::claim(this, on_button);
     return true;
 }
 
@@ -114,16 +126,19 @@ bool BLEMultiMedia::back() {
 }
 
 bool BLEMultiMedia::pause() {
-    Settings::sleep_locked = false;    // backgrounded -> release lock
+    UserButton::release(this);
+    Settings::sleep_locked = false;
     return true;
 }
 
 bool BLEMultiMedia::resume() {
-    Settings::sleep_locked = true;     // foreground again -> re-lock
+    Settings::sleep_locked = true;
+    UserButton::claim(this, on_button);
     return true;
 }
 
 bool BLEMultiMedia::close() {
+    UserButton::release(this);
     Settings::sleep_locked = false;
     return true;
 }

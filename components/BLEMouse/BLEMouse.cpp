@@ -523,15 +523,7 @@ bool BLEMouse::deinit() { return true; }
 
 bool BLEMouse::run()
 {
-    
-    gpio_config_t cfg = {};
-    cfg.pin_bit_mask = 1ULL << BTN_GPIO;
-    cfg.mode         = GPIO_MODE_INPUT;
-    cfg.pull_up_en   = GPIO_PULLUP_ENABLE;
-    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    cfg.intr_type    = GPIO_INTR_DISABLE;
-    gpio_config(&cfg);
-    _btn_last = _btn_prev = gpio_get_level(BTN_GPIO);
+    claimButton();
     if (!s_nimble_up) {
         ESP_UTILS_LOGW("Bluetooth is off (Settings > Bluetooth); the pad will not send anything");
     }
@@ -588,11 +580,29 @@ bool BLEMouse::back()
     return true;
 }
 
-bool BLEMouse::pause()  { return true; }
-bool BLEMouse::resume() { refreshStatusIcon(); return true; }
+bool BLEMouse::pause()
+{
+    UserButton::release(this);
+    return true;
+}
+
+bool BLEMouse::resume()
+{
+    claimButton();
+    refreshStatusIcon();
+    return true;
+}
+
+void BLEMouse::claimButton()
+{
+    UserButton::claim(this);
+    _btn_presses = UserButton::pressCount();   // a press already held is no click
+    _btn_armed = false;
+}
 
 bool BLEMouse::close()
 {
+    UserButton::release(this);
     _pad = nullptr;
     _strip = nullptr;
     _lbl_status = nullptr;
@@ -763,33 +773,25 @@ void BLEMouse::onPadRelease(lv_event_t *e)
 void BLEMouse::onPollTimer(lv_timer_t *t)
 {
     auto *self = static_cast<BLEMouse *>(lv_timer_get_user_data(t));
-    int level = gpio_get_level(BTN_GPIO);
-    if (level == self->_btn_last) {
-        if (self->_btn_stable < 4) self->_btn_stable++;
-    } else {
-        self->_btn_stable = 0;
-        self->_btn_last = level;
-    }
-    int stable = (self->_btn_stable >= 2) ? self->_btn_last : self->_btn_prev;
+    if (!UserButton::isOwner(self)) return;
 
-    if (self->_btn_prev == 1 && stable == 0) {
+    const uint32_t presses = UserButton::pressCount();
+    const bool pressed = UserButton::isPressed();
+    if (presses != self->_btn_presses) {
+        self->_btn_presses = presses;
         self->_btn_press_us = esp_timer_get_time();
         self->_btn_armed = true;
     }
-    if (self->_btn_armed && stable == 0 &&
-        (esp_timer_get_time() - self->_btn_press_us) >= LONG_PRESS_US) {
+    if (!self->_btn_armed) return;
+    if (!pressed) {                                                   // short press: left click
+        send_mouse_report(0x01, 0, 0);
+        send_mouse_report(0x00, 0, 0);
+        self->_btn_armed = false;
+    } else if (esp_timer_get_time() - self->_btn_press_us >= LONG_PRESS_US) {   // right click
         send_mouse_report(0x02, 0, 0);
         send_mouse_report(0x00, 0, 0);
         self->_btn_armed = false;
     }
-    if (self->_btn_prev == 0 && stable == 1) {
-        if (self->_btn_armed) {
-            send_mouse_report(0x01, 0, 0);
-            send_mouse_report(0x00, 0, 0);
-        }
-        self->_btn_armed = false;
-    }
-    self->_btn_prev = stable;
 }
 
 void BLEMouse::refreshStatusIcon()

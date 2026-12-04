@@ -22,6 +22,7 @@
 #pragma once
 
 #include "esp_brookesia.hpp"
+#include "UserButton.hpp"
 #include "esp_log.h"
 #include "lvgl.h"
 #include "driver/gpio.h"
@@ -54,17 +55,12 @@ public:
     static constexpr uint32_t LIGHT_SLEEP_IDLE_MS = 15 * 1000;
     static constexpr uint32_t DEEP_SLEEP_IDLE_MS  = 60 * 1000;
 
-    // GPIO used as wake button. GPIO0 = BOOT button on most ESP32-S3 boards.
-    // Active LOW (pulled up). RTC-capable -> works for deep sleep wake.
-    static constexpr gpio_num_t BTN_WAKE_GPIO = GPIO_NUM_0;
+    static constexpr gpio_num_t BTN_WAKE_GPIO = UserButton::GPIO;   // RTC-capable: deep sleep wake
 
-    // User button held this long, or double-clicked, = quick flashlight
-    // (full-white screen, 100 % brightness, no sleep). Next press turns it off.
-    // Shorter = click, handled on release.
-    static constexpr int64_t FLASHLIGHT_LONG_PRESS_US = 1250 * 1000; // 1.25 s
-    // Max time from a click's release to the second press of a double click.
-    // A single click waits this long before it runs.
-    static constexpr int64_t DOUBLE_CLICK_GAP_US      = 350 * 1000;  // 0.35 s
+    // Held this long or double-clicked = quick flashlight; next press = off.
+    static constexpr int64_t FLASHLIGHT_LONG_PRESS_US = 600 * 1000;
+    // Click release -> second press; a single click waits this long.
+    static constexpr int64_t DOUBLE_CLICK_GAP_US      = 350 * 1000;
 
     // Touch controller interrupt line. BSP_LCD_TOUCH_INT on Waveshare AMOLED 2.06.
     // Active LOW. Not RTC-capable on S3 -> works only for light sleep wake.
@@ -203,7 +199,10 @@ private:
     void prepareDeepSleepPower();
     void wakeFromAnySource();
     void toggleAod();
-    void configureButton();
+    // Click after the double-click gap; double click / long press = flashlight.
+    bool pollButton();
+    // Current press is no click; hold_ok: holding on may still light the flashlight.
+    void resyncButton(bool hold_ok);
 
     // Quick flashlight: white overlay on lv_layer_top() (above every app's
     // screen, absorbs touches), panel at 100 %. Blocks AOD dim, light/deep
@@ -252,7 +251,7 @@ private:
     lv_obj_t   *_lbl_date   = nullptr;
     lv_obj_t   *_lbl_bat    = nullptr;
     lv_timer_t *_tick       = nullptr;   // 1s clock + idle check
-    lv_timer_t *_wake_poll  = nullptr;   // 50ms button poll
+    lv_timer_t *_wake_poll  = nullptr;   // 50 ms button / touch / power key poll
 
     // PMU init guard. Actual XPowersPMU instance lives as a static in the .cpp
     // so XPowersLib templates don't bleed into this header.
@@ -268,16 +267,13 @@ private:
     // State
     State _state = State::ACTIVE;
 
-    // Button debounce
-    int  _btn_last_level   = 1;          // pulled up
-    int  _btn_stable_cnt   = 0;
-    int  _btn_prev_stable  = 1;
-
-    // Button press tracking (click vs long press)
-    int64_t _btn_down_us   = 0;          // debounced press start; 0 = no press tracked
-    bool    _btn_long_ok   = false;      // holding on may still turn the flashlight on
-    bool    _btn_short_ok  = false;      // release may still count as a click
-    int64_t _btn_click_up_us = 0;        // release time of a click waiting for a second press; 0 = none
+    // User button (UserButton: debounced)
+    uint32_t _btn_presses    = 0;        // UserButton::pressCount() at the last poll
+    bool     _btn_was_down   = false;
+    int64_t  _btn_down_us    = 0;        // press tracked since; 0 = none
+    bool     _btn_long_ok    = false;    // holding on may still light the flashlight
+    bool     _btn_short_ok   = false;    // release may still be a click
+    int64_t  _btn_click_up_us = 0;       // click waiting for a second press; 0 = none
 
     // Quick flashlight
     lv_obj_t     *_flashlight    = nullptr;   // overlay on lv_layer_top(), LVGL task only

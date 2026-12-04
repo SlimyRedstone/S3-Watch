@@ -1,6 +1,4 @@
-# Prefix every EEZ Studio symbol per-component before any source is compiled.
-# Lets each app keep its own ui_init / create_screens / objects without
-# multiple-definition link errors.
+# Per-app prefix on EEZ Studio symbols (no multiple definitions).
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_FOUND)
     execute_process(
@@ -19,6 +17,7 @@ endif()
 idf_component_register(
     SRCS
         "main.cpp"
+        "boot.cpp"
         "lv_mem_core_psram.c"
         # "fonts/jetbrains_48_1bpp.c" 
         # "fonts/jetbrains_60_1bpp.c"
@@ -27,9 +26,10 @@ idf_component_register(
         driver
         esp_netif
         esp_pm
-        app_update      # esp_ota_mark_app_valid_cancel_rollback() (rollback)
+        app_update      # rollback confirmation
         brookesia_core
         Screen
+        UserButton
         ClockApp
         Settings
         BLEMouse
@@ -40,17 +40,13 @@ idf_component_register(
         Podometer
         RemoteNow
         Sonometer
-    # lv_mem_core_psram.c defines lv_malloc_core() & co. for liblvgl. Nothing
-    # in main references them, and main's archive is scanned before lvgl's,
-    # so without this the linker drops the object (undefined lv_mem_init...).
-    WHOLE_ARCHIVE
+    WHOLE_ARCHIVE   # keeps lv_mem_core_psram.o: only liblvgl references it
+
 )
 
 target_compile_options(${COMPONENT_LIB} PUBLIC -Wno-missing-field-initializers)
 
-# Function to get component library
 function(get_component_library component_name output_var)
-    # Get the exact component name
     idf_build_get_property(build_components BUILD_COMPONENTS)
     set(TARGET_COMPONENT "")
     foreach(COMPONENT ${build_components})
@@ -60,7 +56,6 @@ function(get_component_library component_name output_var)
         endif()
     endforeach()
 
-    # Get the component library
     if(TARGET_COMPONENT STREQUAL "")
         message(FATAL_ERROR "Component '${component_name}' not found.")
     else()

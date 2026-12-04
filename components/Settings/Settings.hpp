@@ -232,7 +232,7 @@ public:
         uint16_t minor_num;
         uint16_t patch_num;
     };
-    static constexpr FirmwareVersion FW_VERSION = {0, 7, 2};    // installed firmware: bump on every release
+    static constexpr FirmwareVersion FW_VERSION = {0, 7, 3};    // installed firmware: bump on every release
     static FirmwareVersion getVersion() { return FW_VERSION; }
     static const char *getVersionText();                        // "v0.7.0"
 

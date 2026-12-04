@@ -1,32 +1,7 @@
 /*
- * LVGL allocator: internal SRAM while plentiful, PSRAM beyond a floor.
- *
- * Selected with CONFIG_LV_USE_CUSTOM_MALLOC (LV_USE_STDLIB_MALLOC ==
- * LV_STDLIB_CUSTOM). Replaces the clib backend (plain malloc()).
- *
- * Why not plain malloc(): every allocation below
- * CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL lands in internal SRAM first, so the
- * whole UI drained it and the BLE controller/host (internal only) asserted:
- *   assert failed: bt_osi_mem_malloc bt_osi_mem.c:40 (mem != NULL)
- *
- * Why not "everything in PSRAM": LVGL allocates and frees draw tasks every
- * frame and reads the object/style tree for every redraw. Behind the PSRAM
- * cache that halved the frame rate and made the stripe-by-stripe flush
- * visible as tearing.
- *
- * Policy:
- *   - size >= LV_PSRAM_ALWAYS_BYTES (layer buffers, snapshots): PSRAM.
- *   - otherwise internal, as long as internal free stays above
- *     LV_INTERNAL_FLOOR_BYTES after the allocation; else PSRAM.
- *   - PSRAM full or absent: internal anyway.
- * The floor is what the radio needs: BLE controller + Wi-Fi/ESP-NOW live
- * entirely in internal SRAM (the NimBLE host heap is in PSRAM, see
- * CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL). When the stack is up it sits
- * inside the floor, so LVGL simply keeps spilling to PSRAM until it is
- * stopped again. BLEMouse refuses to start below 72 KB free (BLE_MIN_INTERNAL_FREE).
- *
- * The DMA draw buffers are not allocated here (main.cpp hands LVGL two
- * internal buffers via lv_display_set_buffers()).
+ * LVGL allocator (CONFIG_LV_USE_CUSTOM_MALLOC): internal SRAM while free
+ * internal stays above LV_INTERNAL_FLOOR_BYTES (BLE / Wi-Fi need it), PSRAM
+ * beyond, and always PSRAM from LV_PSRAM_ALWAYS_BYTES (layers, snapshots).
  */
 #include "lvgl.h"
 
@@ -43,8 +18,6 @@
 
 static inline bool internal_has_room(size_t size)
 {
-    /* heap_caps_get_free_size() just sums the free counters of the internal
-     * heaps: no walk, no lock, cheap enough per allocation. */
     size_t free_b = heap_caps_get_free_size(LV_INT_CAPS);
     return free_b > size + LV_INTERNAL_FLOOR_BYTES;
 }
@@ -89,9 +62,7 @@ void * lv_realloc_core(void * p, size_t new_size)
         heap_caps_free(p);
         return NULL;
     }
-    /* Keep a block where it is when it can grow in place; heap_caps_realloc
-     * only moves it if the caps no longer match. Small blocks stay in their
-     * current heap, large ones go to PSRAM. */
+    /* small blocks stay in their heap, large ones go to PSRAM */
     uint32_t caps = (new_size >= LV_PSRAM_ALWAYS_BYTES) ? LV_PSRAM_CAPS
                     : (p != NULL && esp_ptr_external_ram(p)) ? LV_PSRAM_CAPS
                     : pick_caps(new_size);

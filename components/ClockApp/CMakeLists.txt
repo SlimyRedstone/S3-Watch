@@ -17,7 +17,7 @@ idf_component_register(
         ${CMAKE_CURRENT_LIST_DIR}
         ${CMAKE_CURRENT_LIST_DIR}/icon
         ${CMAKE_CURRENT_LIST_DIR}/fonts
-    REQUIRES driver esp_hw_support XPowersLib Settings Screen
+    REQUIRES driver esp_hw_support XPowersLib Settings Screen UserButton
     WHOLE_ARCHIVE   # Keep static plugin registrar linked.
 )
 

@@ -3,14 +3,13 @@
 #include "esp_brookesia.hpp"
 #include "esp_log.h"
 #include "lvgl.h"
-#include "driver/gpio.h"
+#include "UserButton.hpp"
 
 namespace esp_brookesia::apps {
 
 class BLEMouse : public systems::phone::App {
 public:
-    static constexpr gpio_num_t BTN_GPIO          = GPIO_NUM_0;
-    static constexpr int64_t    LONG_PRESS_US     = 500 * 1000;
+    static constexpr int64_t    LONG_PRESS_US     = 500 * 1000;   // user button: right click
     static constexpr float      MOVE_GAIN         = 1.5f;
 
     // Touch gestures on the pad.
@@ -46,6 +45,7 @@ private:
     static void onPadPressing(lv_event_t *e);
     static void onPadRelease(lv_event_t *e);
     static void onPollTimer(lv_timer_t *t);
+    void claimButton();
     void refreshStatusIcon();
 
     static BLEMouse *_instance;
@@ -68,9 +68,7 @@ private:
     bool       _strip_scroll = false;   // press started in the right-edge scroll strip
     int        _strip_last_y = 0;       // LVGL point Y at the previous sample (strip mode)
 
-    int        _btn_last     = 1;
-    int        _btn_stable   = 0;
-    int        _btn_prev     = 1;
+    uint32_t   _btn_presses  = 0;       // UserButton::pressCount() at the last poll
     int64_t    _btn_press_us = 0;
     bool       _btn_armed    = false;
 };

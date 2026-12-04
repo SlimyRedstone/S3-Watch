@@ -745,6 +745,20 @@ Log: `Init static rx buffer size: 2212`, `malloc buffer fail`, `Expected to init
   waitChoice`), shared by both flows.
 - `ui/screens.h`: `BUTTON_CHECK_UPDATES = 1,,` (syntax error) -> `= 1,`.
 
+### User button shared by all apps (`components/UserButton`, new) + `main.cpp` split
+
+- `UserButton`: GPIO0, any-edge interrupt -> task, 20 ms debounce. `isPressed()`, `pressedSinceUs()`,
+  `pressCount()` (catches taps between polls). `claim(owner, cb)` / `release(owner)`: the owner gets PRESS / RELEASE
+  callbacks (button task); ClockApp ignores the button while it is claimed (except to turn its flashlight off).
+  `suspend()` / `resume()` around ClockApp's light sleep and deep sleep (the pin goes to the wake-up logic).
+- ClockApp: own GPIO config and debounce removed, `pollButton()` reads UserButton. BLEMouse: claims the button in
+  `run()` / `resume()`, releases in `pause()` / `close()`. BLEMultiMedia: shutter on PRESS via a claim callback.
+- `main.cpp`: only the app install (Settings > Apps, Clock + Settings always) and the first app start. The rest moved
+  to `main/boot.cpp` (`boot::start / waitSettings / uiReady / finish`, `boot::QuietLog`). `UserButton::begin()` in
+  `boot::start()`, after the ULP / Smart Shutdown wake paths. Comments shortened in `main/`.
+- `light_sleep_enable = true` kept from `main.cpp`: without `CONFIG_FREERTOS_USE_TICKLESS_IDLE`, `esp_pm_configure()`
+  returns `ESP_ERR_NOT_SUPPORTED` and applies nothing (DFS off too).
+
 ## 5. What to do now
 
 1. `idf.py build` (full build, link untested by me).
