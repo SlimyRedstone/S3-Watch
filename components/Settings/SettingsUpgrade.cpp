@@ -5,15 +5,20 @@
  *   1. Wi-Fi: requestWifi() (Settings connects to the saved networks, see
  *      SettingsWifi.cpp), then wait for the connection. Wi-Fi disabled or no
  *      usable network saved: the user is told why, nothing else happens.
- *   2. GET cfg.upgrade.src_url, expected answer:
+ *   2. GET cfg.upgrade.src_url: {"version":"v1.2.0","url":"<release document>"},
+ *      then GET that url:
  *        {"last":{"t":"v1.2.0","n":[1,2,0]}, "url":"https://.../v1.2.0.bin",
- *         "file":{"hash":"<64 hex digits: SHA-256 of the .bin>"}}
+ *         "file":{"size":{"bytes":N,"str":"N"},"hash":"<64 hex digits: SHA-256 of the .bin>"},
+ *         "version":{"ota":true}}
  *   3. Installed version (Settings::getVersion()) >= latest: "up to date".
- *   4. Older: an SD card and file.hash are mandatory (no hash = not
- *      downloaded: it could not be verified).
- *   5. /sdcard/.temp/<name> already there and its SHA-256 matches: used as is.
- *      Else (missing, another release, damaged): deleted, downloaded again
- *      (text + progress bar), then its SHA-256 checked; a mismatch deletes it.
+ *   4. Older: version.ota must be true (false/missing: "update from a
+ *      computer", nothing downloaded). file.hash and an SD card are mandatory
+ *      (no hash = not downloaded: it could not be verified). file.size, when
+ *      given, must fit the OTA slot.
+ *   5. /sdcard/.temp/<name> already there, of file.size bytes, and its SHA-256
+ *      matches: used as is. Else (missing, another release, damaged): deleted,
+ *      downloaded again (text + progress bar, size checked against file.size),
+ *      then its SHA-256 checked; a mismatch deletes it.
  *   6. Wi-Fi released. Confirmation box (Install / Cancel) with the warning:
  *      do not switch the watch off, plug it in. No answer within
  *      CONFIRM_TIMEOUT_US = cancel. Cancel keeps the file for the next check.
@@ -38,6 +43,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <pthread.h>
@@ -279,6 +285,46 @@ void http_free(esp_http_client_handle_t client)
     esp_http_client_cleanup(client);
 }
 
+// GET url, body (VERSION_JSON_MAX max) parsed as JSON. nullptr + err on failure, else the caller cJSON_Delete()s it.
+cJSON *http_get_json(const char *url, const char *what, char *err, size_t err_len)
+{
+    esp_http_client_handle_t client = http_new(url);
+    if (client == nullptr) {
+        snprintf(err, err_len, "HTTP client init failed (memory).");
+        return nullptr;
+    }
+    char *body = (char *)heap_caps_calloc(1, VERSION_JSON_MAX + 1, MALLOC_CAP_8BIT);
+    if (body == nullptr) {
+        snprintf(err, err_len, "Out of memory.");
+        http_free(client);
+        return nullptr;
+    }
+
+    cJSON *j = nullptr;
+    int64_t length = 0;
+    const int status = http_open(client, &length, err, err_len);
+    if (status == 200) {
+        int total = 0;
+        bool read_ok = true;
+        while (total < VERSION_JSON_MAX) {
+            const int r = esp_http_client_read(client, body + total, VERSION_JSON_MAX - total);
+            if (r < 0) { read_ok = false; break; }
+            if (r == 0) break;
+            total += r;
+        }
+        if (!read_ok || total == 0) {
+            snprintf(err, err_len, "%s: empty or broken answer from the update server.", what);
+        } else if ((j = cJSON_Parse(body)) == nullptr) {
+            snprintf(err, err_len, "%s: the update server did not answer JSON.", what);
+        }
+    } else if (status > 0) {
+        snprintf(err, err_len, "%s: the update server answered HTTP %d.", what, status);
+    }
+    heap_caps_free(body);
+    http_free(client);
+    return j;
+}
+
 // Last path segment of the URL, safe for FAT: [A-Za-z0-9._-], else "firmware.bin".
 void file_name_from_url(const char *url, char *out, size_t out_len)
 {
@@ -316,6 +362,13 @@ bool download_firmware(const Settings::UpdateInfo &info, const char *path, char 
         http_free(client);
         return false;
     }
+    if (length > 0 && info.size > 0 && length != info.size) {
+        snprintf(err, err_len, "The server sends %lld bytes, the release says %lld.", (long long)length,
+                 (long long)info.size);
+        http_free(client);
+        return false;
+    }
+    if (length <= 0) length = info.size;              // chunked answer: published size for the bar and the check
 
     FILE *f = fopen(part, "wb");
     if (f == nullptr) {
@@ -559,11 +612,30 @@ bool run_update(bool &wifi_held)
         return false;
     }
 
+    if (!info.ota) {
+        snprintf(text, sizeof(text),
+                 "Firmware %s is available (installed: %s), but it cannot be installed over the air.\n\n"
+                 "Update the watch from a computer, over USB.",
+                 info.tag, Settings::getVersionText());
+        ui_message("USB update required", text);
+        return false;
+    }
+
     if (!info.has_sha256) {
         snprintf(text, sizeof(text),
                  "Firmware %s is available, but the update server gives no SHA-256 for it (file.hash).\n\n"
                  "It cannot be verified, so it is not downloaded.",
                  info.tag);
+        ui_message("Update refused", text);
+        return false;
+    }
+
+    const esp_partition_t *slot = esp_ota_get_next_update_partition(nullptr);
+    if (slot != nullptr && info.size > (int64_t)slot->size) {
+        snprintf(text, sizeof(text),
+                 "Firmware %s is %lld KB, the update slot holds %lu KB.\n\n"
+                 "Update the watch from a computer, over USB.",
+                 info.tag, (long long)(info.size / 1024), (unsigned long)(slot->size / 1024));
         ui_message("Update refused", text);
         return false;
     }
@@ -591,7 +663,12 @@ bool run_update(bool &wifi_held)
     char hex[SHA256_LEN * 2 + 1];
     bool have_file = false;
     struct stat st = {};
-    if (stat(path, &st) == 0) {
+    const bool exists = (stat(path, &st) == 0);
+    if (exists && info.size > 0 && (int64_t)st.st_size != info.size) {
+        ESP_UTILS_LOGW("%s: %lld bytes, expected %lld: downloading again", path, (long long)st.st_size,
+                       (long long)info.size);
+        remove(path);
+    } else if (exists) {
         snprintf(text, sizeof(text), "Verifying %s (SHA-256)\n0 %%", info.tag);
         ui_box("Firmware update", text, BOX_CLOSE | BOX_BAR);
         if (hash_file(path, info.tag, digest, err, sizeof(err)) && memcmp(digest, info.sha256, SHA256_LEN) == 0) {
@@ -735,90 +812,91 @@ const char *Settings::getVersionText()
 bool Settings::fetchLatestVersion(UpdateInfo &out, char *err, size_t err_len)
 {
     out = {};
-    const char *url = cfg.upgrade.src_url;
-    if (url[0] == '\0') {
+    const char *src = cfg.upgrade.src_url;
+    if (src[0] == '\0') {
         snprintf(err, err_len, "No update URL set (settings.upgrade.src_url).");
         return false;
     }
-    esp_http_client_handle_t client = http_new(url);
-    if (client == nullptr) {
-        snprintf(err, err_len, "HTTP client init failed (memory).");
+
+    // 1. {"version":"v1.2.0","url":"<release document>"}
+    cJSON *j = http_get_json(src, "Version check", err, err_len);
+    if (j == nullptr) return false;
+    char doc_url[sizeof(out.url)] = {0};
+    cJSON *doc = cJSON_GetObjectItem(j, "url");
+    cJSON *ver = cJSON_GetObjectItem(j, "version");
+    const bool have_doc = cJSON_IsString(doc) && doc->valuestring[0] != '\0' &&
+                          strlen(doc->valuestring) < sizeof(doc_url);
+    if (have_doc) {
+        strcpy(doc_url, doc->valuestring);
+        ESP_UTILS_LOGI("Server version %s, release document %s", cJSON_IsString(ver) ? ver->valuestring : "?", doc_url);
+    }
+    cJSON_Delete(j);
+    if (!have_doc) {
+        snprintf(err, err_len, "Version check: no valid release URL in the server answer.");
         return false;
     }
-    char *body = (char *)heap_caps_calloc(1, VERSION_JSON_MAX + 1, MALLOC_CAP_8BIT);
-    if (body == nullptr) {
-        snprintf(err, err_len, "Out of memory.");
-        http_free(client);
-        return false;
+
+    // 2. Release document
+    j = http_get_json(doc_url, "Release info", err, err_len);
+    if (j == nullptr) return false;
+    cJSON *last = cJSON_GetObjectItem(j, "last");
+    cJSON *n    = cJSON_GetObjectItem(last, "n");
+    cJSON *t    = cJSON_GetObjectItem(last, "t");
+    cJSON *fw   = cJSON_GetObjectItem(j, "url");
+    cJSON *file = cJSON_GetObjectItem(j, "file");
+    cJSON *sha  = cJSON_GetObjectItem(file, "hash");
+    cJSON *size = cJSON_GetObjectItem(file, "size");
+    cJSON *ota  = cJSON_GetObjectItem(cJSON_GetObjectItem(j, "version"), "ota");
+
+    bool have_version = false;
+    if (cJSON_IsArray(n) && cJSON_GetArraySize(n) >= 3) {
+        cJSON *a = cJSON_GetArrayItem(n, 0), *b = cJSON_GetArrayItem(n, 1), *c = cJSON_GetArrayItem(n, 2);
+        if (cJSON_IsNumber(a) && cJSON_IsNumber(b) && cJSON_IsNumber(c) &&
+            a->valueint >= 0 && b->valueint >= 0 && c->valueint >= 0 &&
+            a->valueint <= 0xFFFF && b->valueint <= 0xFFFF && c->valueint <= 0xFFFF) {
+            out.version = {(uint16_t)a->valueint, (uint16_t)b->valueint, (uint16_t)c->valueint};
+            have_version = true;
+        }
     }
+    if (!have_version && cJSON_IsString(t)) have_version = parse_tag(t->valuestring, out.version);
 
     bool ok = false;
-    int64_t length = 0;
-    const int status = http_open(client, &length, err, err_len);
-    if (status == 200) {
-        int total = 0;
-        bool read_ok = true;
-        while (total < VERSION_JSON_MAX) {
-            const int r = esp_http_client_read(client, body + total, VERSION_JSON_MAX - total);
-            if (r < 0) { read_ok = false; break; }
-            if (r == 0) break;
-            total += r;
-        }
-        if (!read_ok || total == 0) {
-            snprintf(err, err_len, "Empty or broken answer from the update server.");
+    if (!have_version) {
+        snprintf(err, err_len, "Release info: no version number in the server answer.");
+    } else if (!cJSON_IsString(fw) || fw->valuestring[0] == '\0') {
+        snprintf(err, err_len, "Release info: no firmware URL in the server answer.");
+    } else if (strlen(fw->valuestring) >= sizeof(out.url)) {
+        snprintf(err, err_len, "Release info: firmware URL too long.");
+    } else {
+        strcpy(out.url, fw->valuestring);
+        if (cJSON_IsString(t) && strlen(t->valuestring) < sizeof(out.tag)) {
+            strcpy(out.tag, t->valuestring);
         } else {
-            cJSON *j = cJSON_Parse(body);
-            cJSON *last = cJSON_GetObjectItem(j, "last");
-            cJSON *n    = cJSON_GetObjectItem(last, "n");
-            cJSON *t    = cJSON_GetObjectItem(last, "t");
-            cJSON *fw   = cJSON_GetObjectItem(j, "url");
-            cJSON *sha  = cJSON_GetObjectItem(cJSON_GetObjectItem(j, "file"), "hash");   // file.hash (NULL-safe)
-
-            bool have_version = false;
-            if (cJSON_IsArray(n) && cJSON_GetArraySize(n) >= 3) {
-                cJSON *a = cJSON_GetArrayItem(n, 0), *b = cJSON_GetArrayItem(n, 1), *c = cJSON_GetArrayItem(n, 2);
-                if (cJSON_IsNumber(a) && cJSON_IsNumber(b) && cJSON_IsNumber(c) &&
-                    a->valueint >= 0 && b->valueint >= 0 && c->valueint >= 0 &&
-                    a->valueint <= 0xFFFF && b->valueint <= 0xFFFF && c->valueint <= 0xFFFF) {
-                    out.version = {(uint16_t)a->valueint, (uint16_t)b->valueint, (uint16_t)c->valueint};
-                    have_version = true;
-                }
-            }
-            if (!have_version && cJSON_IsString(t)) have_version = parse_tag(t->valuestring, out.version);
-
-            if (j == nullptr) {
-                snprintf(err, err_len, "The update server did not answer JSON.");
-            } else if (!have_version) {
-                snprintf(err, err_len, "No version number in the server answer.");
-            } else if (!cJSON_IsString(fw) || fw->valuestring[0] == '\0') {
-                snprintf(err, err_len, "No firmware URL in the server answer.");
-            } else if (strlen(fw->valuestring) >= sizeof(out.url)) {
-                snprintf(err, err_len, "Firmware URL too long.");
-            } else {
-                strcpy(out.url, fw->valuestring);
-                if (cJSON_IsString(t) && strlen(t->valuestring) < sizeof(out.tag)) {
-                    strcpy(out.tag, t->valuestring);
-                } else {
-                    snprintf(out.tag, sizeof(out.tag), "v%u.%u.%u", (unsigned)out.version.major_num,
-                             (unsigned)out.version.minor_num, (unsigned)out.version.patch_num);
-                }
-                // Optional here (the "up to date" answer does not need it);
-                // run_update() refuses to download without it.
-                out.has_sha256 = cJSON_IsString(sha) && parse_sha256(sha->valuestring, out.sha256);
-                if (cJSON_IsString(sha) && !out.has_sha256) {
-                    ESP_UTILS_LOGW("file.hash in the server answer is not 64 hex digits: ignored");
-                }
-                ok = true;
-            }
-            cJSON_Delete(j);
+            snprintf(out.tag, sizeof(out.tag), "v%u.%u.%u", (unsigned)out.version.major_num,
+                     (unsigned)out.version.minor_num, (unsigned)out.version.patch_num);
         }
-    } else if (status > 0) {
-        snprintf(err, err_len, "Update server answered HTTP %d.", status);
+        cJSON *bytes = cJSON_GetObjectItem(size, "bytes");
+        cJSON *str   = cJSON_GetObjectItem(size, "str");
+        if (cJSON_IsNumber(bytes)) {
+            out.size = (int64_t)bytes->valuedouble;
+        } else if (cJSON_IsString(str)) {
+            out.size = strtoll(str->valuestring, nullptr, 10);
+        }
+        if (out.size < 0) out.size = 0;
+        out.ota = cJSON_IsTrue(ota);
+        // Optional here (the "up to date" answer does not need it);
+        // run_update() refuses to download without it.
+        out.has_sha256 = cJSON_IsString(sha) && parse_sha256(sha->valuestring, out.sha256);
+        if (cJSON_IsString(sha) && !out.has_sha256) {
+            ESP_UTILS_LOGW("file.hash in the server answer is not 64 hex digits: ignored");
+        }
+        ok = true;
     }
-
-    heap_caps_free(body);
-    http_free(client);
-    if (ok) ESP_UTILS_LOGI("Latest firmware %s at %s (sha256: %s)", out.tag, out.url, out.has_sha256 ? "yes" : "no");
+    cJSON_Delete(j);
+    if (ok) {
+        ESP_UTILS_LOGI("Latest firmware %s at %s (%lld bytes, sha256: %s, ota: %s)", out.tag, out.url,
+                       (long long)out.size, out.has_sha256 ? "yes" : "no", out.ota ? "yes" : "no");
+    }
     return ok;
 }
 

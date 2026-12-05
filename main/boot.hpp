@@ -15,7 +15,7 @@ struct QuietLog {
 // Hardware, user button, display, phone system (not begun). nullptr on failure.
 Phone *start();
 void waitSettings();
-// LVGL lock held: backlight on, status bar clock.
+// LVGL lock held: backlight on, status bar clock, SD card wallpaper.
 void uiReady(Phone *phone);
 // Outside the LVGL lock: OTA image confirmation, optional memory log.
 void finish(Phone *phone);

@@ -18,6 +18,7 @@ idf_component_register(
     SRCS
         "main.cpp"
         "boot.cpp"
+        "wallpaper.cpp"
         "lv_mem_core_psram.c"
         # "fonts/jetbrains_48_1bpp.c" 
         # "fonts/jetbrains_60_1bpp.c"
@@ -27,6 +28,8 @@ idf_component_register(
         esp_netif
         esp_pm
         app_update      # rollback confirmation
+        esp_partition   # wallpaper flash copy
+        mbedtls         # wallpaper SHA-256
         brookesia_core
         Screen
         UserButton

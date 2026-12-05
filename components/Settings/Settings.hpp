@@ -232,21 +232,25 @@ public:
         uint16_t minor_num;
         uint16_t patch_num;
     };
-    static constexpr FirmwareVersion FW_VERSION = {0, 7, 3};    // installed firmware: bump on every release
+    static constexpr FirmwareVersion FW_VERSION = {0, 7, 4};    // installed firmware: bump on every release
     static FirmwareVersion getVersion() { return FW_VERSION; }
     static const char *getVersionText();                        // "v0.7.0"
 
-    // Latest release, as published at cfg.upgrade.src_url:
+    // Latest release. GET cfg.upgrade.src_url -> {"version":"v1.2.0","url":"<release document>"},
+    // then GET that url ->
     //   {"last":{"t":"v1.2.0","n":[1,2,0]}, "url":"https://.../v1.2.0.bin",
-    //    "file":{"hash":"<64 hex digits: SHA-256 of the .bin>"}}
+    //    "file":{"size":{"bytes":N,"str":"N"},"hash":"<64 hex digits: SHA-256 of the .bin>"},
+    //    "version":{"ota":true}}
     struct UpdateInfo {
         FirmwareVersion version;                                // from "n" (or parsed from "t")
         char tag[32];                                           // "t", e.g. "v1.2.0"
         char url[256];                                          // firmware image
+        int64_t size;                                           // "file.size.bytes", 0: unknown
         uint8_t sha256[32];                                     // "file.hash", valid if has_sha256
         bool has_sha256;                                        // false: missing / not 64 hex digits
+        bool ota;                                               // "version.ota", false/missing: USB update only
     };
-    // Blocking HTTP(S) GET + parse. Do not call from the LVGL task. On failure
+    // Two blocking HTTP(S) GETs + parse. Do not call from the LVGL task. On failure
     // returns false with a user-readable reason in err.
     static bool fetchLatestVersion(UpdateInfo &out, char *err, size_t err_len);
     // "Check for updates" button, on a worker thread, with message boxes:

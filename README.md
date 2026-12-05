@@ -10,7 +10,9 @@ installed into a launcher.
 
 - ESP-IDF **v5.5.2** (exact version, other releases are untested; v5.4.3 was the previous baseline)
 - Waveshare ESP32-S3-Touch-AMOLED-2.06 board
-- A microSD card (required by the Recorder and by persisted settings)
+- A microSD card (required by the Recorder and by persisted settings). Optional:
+  `background.png`, `.jpg` or `.bmp` at its root becomes the home screen wallpaper (copied to flash, kept
+  without the card; a card without the file removes it)
 - Python 3 (used by the build to generate per-app UI symbols)
 
 ## Hardware

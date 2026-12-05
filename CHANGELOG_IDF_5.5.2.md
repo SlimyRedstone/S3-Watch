@@ -721,6 +721,11 @@ Log: `Init static rx buffer size: 2212`, `malloc buffer fail`, `Expected to init
   unless confirmed), commit "Release vX.Y.Z", annotated tag, push branch + tag. Optional `gh release create` with the
   .bin if `gh` is installed.
 - Folder and base URL remembered in `dev/.release.local.json` (added to `.gitignore`).
+- Later: `version.json` replaced by the release document `<folder>/vX.Y.Z.json`, next to the `.bin` (the server's
+  version endpoint points to it): `last`, `url`, `file.size` (`bytes` + `str`), `file.hash`, `version.ota`.
+  `version.ota` is asked. Default no when `partitions.csv` or an sdkconfig `CONFIG_PARTITION_TABLE_*`,
+  `CONFIG_BOOTLOADER_*` (except `_LOG_*`), `CONFIG_SECURE_*`, `CONFIG_ESPTOOLPY_FLASHSIZE/MODE/FREQ` option differs
+  from the last `vX.Y.Z` tag (the changes are listed), or when there is no tag yet.
 
 ### Settings > Upgrade: "Update Time and RTC" (NTP), timezone, RTC in UTC (`SettingsTime.cpp`)
 - Button `BUTTON_UPDATE_TIME_RTC` -> `Settings::syncTimeNtp()`. Worker pthread (`time_sync`, 6 KB PSRAM stack):
@@ -756,8 +761,57 @@ Log: `Init static rx buffer size: 2212`, `malloc buffer fail`, `Expected to init
 - `main.cpp`: only the app install (Settings > Apps, Clock + Settings always) and the first app start. The rest moved
   to `main/boot.cpp` (`boot::start / waitSettings / uiReady / finish`, `boot::QuietLog`). `UserButton::begin()` in
   `boot::start()`, after the ULP / Smart Shutdown wake paths. Comments shortened in `main/`.
-- `light_sleep_enable = true` kept from `main.cpp`: without `CONFIG_FREERTOS_USE_TICKLESS_IDLE`, `esp_pm_configure()`
-  returns `ESP_ERR_NOT_SUPPORTED` and applies nothing (DFS off too).
+- `light_sleep_enable` back to `false`: without `CONFIG_FREERTOS_USE_TICKLESS_IDLE`, `true` makes
+  `esp_pm_configure()` return `ESP_ERR_NOT_SUPPORTED` and apply nothing (DFS off too).
+
+### Home screen wallpaper from the SD card (`main/wallpaper.cpp`, new)
+
+- `boot::uiReady()` starts a task (core 0, priority 1): waits for the SD mount (10 s max), then tries
+  `/sdcard/background.png`, `.jpg`, `.jpeg`, `.bmp` (FAT: any case). First one decoded becomes the background image of
+  the main screen object (what `wallpaper_image_resource` in `core_data.hpp` targets). None or unreadable: 0x050505 as
+  before. No boot delay: the launcher shows first, the picture appears when decoded.
+- Any size: scaled to cover 410x502, centred crop, nearest pixel. Kept as RGB565 in PSRAM (402 KB, for good).
+- Decoders, all streaming (big photos fit), no sdkconfig change, no LVGL decoder:
+  - JPEG: ROM TJpgDec (`esp32s3/rom/tjpgd.h`), baseline colour only (no progressive, no grayscale). Decoded at 1/2,
+    1/4 or 1/8 when the result still covers the screen.
+  - PNG: ROM miniz `tinfl` + own chunk parser and unfilter. Gray 1-16 bits, RGB 8/16, palette 1-8 bits + tRNS,
+    gray+alpha, RGBA; alpha blended over black. Not interlaced.
+  - BMP: uncompressed 1/4/8/16/24/32 bits, BI_BITFIELDS, bottom-up and top-down. Reads only the rows it needs.
+- Host test (zlib in place of `tinfl`, LVGL's TJpgDec copy in place of the ROM one): PNG / BMP bit-exact against
+  Pillow on 19 files; JPEG within decoder rounding at every scale; truncated PNG, progressive JPEG, GIF rejected.
+
+### Wallpaper flash copy (`partitions.csv`: `wallpaper`, data 0x40, 0xF7D000, 0x65000)
+
+- Partition = 410 x 502 x 2 bytes of RGB565 (411 640) rounded up to 4 KB sectors; the 44-byte header sits in the
+  slack at 0x64800: magic, version, size, colour format, SHA-256 of the source file.
+- Boot: flash copy mmapped and copied to PSRAM (no decode, no SD card needed), shown at once. Then, card mounted:
+  SHA-256 of `background.*` vs the stored one. Same: nothing else. Different: decoded, shown, written to flash.
+  Card without a picture: copy erased, plain colour. No card: copy kept. Undecodable picture: copy kept.
+- Write order: header sector erased first, rest erased, pixels, header last. A power cut at any step leaves no
+  valid copy (never a half-written picture); the next boot with the card rewrites it.
+- Writing (only when the picture changes): ~400 KB erase + program, the UI stalls during flash operations.
+- No `wallpaper` partition (OTA-only update, table not reflashed): warning, SD card decode every boot as before.
+  The partition table only changes with a USB flash (`idf.py flash`).
+- Host test (RAM flash with NOR rules, power cut injected after each flash operation): 19 scenarios pass.
+- Status bar background: black, transparent by default (`main/dark/status_bar_data.hpp`). Each time a wallpaper is
+  shown, `update_bar()` averages the linear luminance of the wallpaper under the bar in 16 px columns; one column
+  with a contrast below 3:1 against the white text (WCAG AA, large text) -> opacity 120/255, else 0. No wallpaper ->
+  0. `wallpaper::load()` takes the bar object (parent of `getAreaObject(0)`, Brookesia has no getter). Host test:
+  10 synthetic wallpapers (greys around the threshold, specks, one bright patch, pure colours, gradient) pass.
+
+### Settings > Upgrade: two-step server documents, OTA flag, file size (`SettingsUpgrade.cpp`)
+
+- `settings.upgrade.src_url` (default unchanged, `.../s3-watch/version`) now answers
+  `{"version":"v0.7.3","url":"<release document>"}`. The release document at that `url` holds the old fields plus
+  `file.size` (`{"bytes":N,"str":"N"}`) and `version.ota`. Two HTTPS GETs (`http_get_json()`), two TLS handshakes.
+- `UpdateInfo` gains `size` (`file.size.bytes`, `str` as fallback, 0 = unknown) and `ota` (`version.ota`).
+- Newer release with `version.ota` false or missing: "USB update required" (update from a computer), nothing
+  downloaded. Up to date: "up to date" as before, the flag is not looked at.
+- `file.size` known: refused before downloading if larger than the OTA slot; a file already in `.temp/` of another
+  size is re-downloaded without hashing it; the download is refused if Content-Length differs, and checked against it
+  at the end (also used for the progress bar when the server sends no length).
+- Watches on older firmware expect the old one-document format at `src_url`: they report "No version number" and
+  must be updated over USB.
 
 ## 5. What to do now
 

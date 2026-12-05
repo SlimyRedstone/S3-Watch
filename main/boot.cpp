@@ -6,6 +6,7 @@
 #include "Podometer.hpp"
 #include "Settings.hpp"
 #include "UserButton.hpp"
+#include "wallpaper.hpp"
 #include "./dark/stylesheet.hpp"
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
@@ -213,6 +214,9 @@ void uiReady(Phone *phone)
 {
     apps::ClockApp::setBacklight(true);
     lv_timer_create(status_bar_clock, 500, phone);
+    auto &display = phone->getDisplay();
+    lv_obj_t *area = display.getStatusBar()->getAreaObject(0);   // the bar's main object has no getter
+    wallpaper::load(display.getMainScreenObject(), area != nullptr ? lv_obj_get_parent(area) : nullptr);
 }
 
 static void start_mem_info(Phone *phone)

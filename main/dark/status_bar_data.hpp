@@ -25,7 +25,7 @@ constexpr StatusBar::Data STYLESHEET_410_502_DARK_STATUS_BAR_DATA = {
         .size = gui::StyleSize::RECT_PERCENT(100, 10),
         .size_min = gui::StyleSize::RECT_W_PERCENT(100, 24),
         .size_max = gui::StyleSize::RECT_W_PERCENT(100, 50),
-        .background_color = gui::StyleColor::COLOR_WITH_OPACITY(0, 0),
+        .background_color = gui::StyleColor::COLOR_WITH_OPACITY(0x000000, 0),   // opacity set by main/wallpaper.cpp
         .text_font = gui::StyleFont::HEIGHT_PERCENT(60),
         .text_color = gui::StyleColor::COLOR(0xFFFFFF),
     },
