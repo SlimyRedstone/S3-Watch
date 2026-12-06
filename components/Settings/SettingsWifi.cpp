@@ -101,6 +101,8 @@ bool         s_idle_armed    = false;
 TickType_t   s_idle_end      = 0;
 TickType_t   s_rssi_next     = 0;
 const char  *s_last_reason   = "";
+size_t       s_free_at_start = 0;                     // internal RAM before radio_start, for the session low point
+bool         s_monitoring    = false;                 // heap local-minimum monitor running
 
 enum class Cmd : uint8_t { EVAL, STA_START, DISCONNECTED, GOT_IP };
 struct Msg {
@@ -229,6 +231,14 @@ void radio_stop()
     s_rssi = 0;
     s_ip   = 0;
     xEventGroupClearBits(s_bits, BIT_CONNECTED);
+    if (s_monitoring) {
+        // Whole-system low point while the radio was on: calibrates WIFI_MIN_INTERNAL_FREE.
+        const size_t low = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+        heap_caps_monitor_local_minimum_free_size_stop();
+        s_monitoring = false;
+        ESP_UTILS_LOGI("Wi-Fi session: internal RAM %u at start, lowest %u (peak use %u)", (unsigned)s_free_at_start,
+                       (unsigned)low, (unsigned)(s_free_at_start > low ? s_free_at_start - low : 0));
+    }
     ESP_UTILS_LOGI("Radio off (internal RAM free %u)", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 }
 
@@ -248,6 +258,8 @@ bool radio_start()
                    (unsigned)(free_before / 1024));
         return false;
     }
+    s_free_at_start = free_before;
+    if (!s_monitoring) s_monitoring = heap_caps_monitor_local_minimum_free_size_start() == ESP_OK;
     if (s_sta == nullptr) s_sta = esp_netif_create_default_wifi_sta();
     if (s_sta != nullptr) {
         // Name the router shows for the watch (DHCP option 12), before DHCP starts.
@@ -269,6 +281,10 @@ bool radio_start()
         if (s_sta != nullptr) {
             esp_netif_destroy_default_wifi(s_sta);
             s_sta = nullptr;
+        }
+        if (s_monitoring) {
+            heap_caps_monitor_local_minimum_free_size_stop();
+            s_monitoring = false;
         }
         if (e == ESP_ERR_NO_MEM) {
             set_failed("Not enough memory to start Wi-Fi (%u KB free). Turn Bluetooth off and try again.",

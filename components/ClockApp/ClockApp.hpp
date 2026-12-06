@@ -213,7 +213,6 @@ private:
     void flashlightOff();
     static void onFlashlightDeleted(lv_event_t *e);
     bool isForeground() const;
-    bool isLauncherVisible() const;
     void bringToForeground();
 
     // System time from the RTC (Settings::timeFromRtc(): PCF85063A, UTC).

@@ -44,6 +44,7 @@ idf_component_register(
         RemoteNow
         Sonometer
     WHOLE_ARCHIVE   # keeps lv_mem_core_psram.o: only liblvgl references it
+        FileExplorer
 
 )
 

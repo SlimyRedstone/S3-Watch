@@ -13,8 +13,8 @@
 
 #define SCREEN_DRIVER          SCREEN_DRIVER_BSP
 
-// Draw buffers, both drivers: 2 x 410 x lines x 2 bytes of internal DMA RAM (20 = 2 x 16.4 KB).
-#define SCREEN_DRAW_LINES      20
+// Draw buffers, both drivers: 2 x 410 x lines x 2 bytes of internal DMA RAM (16 = 2 x 13.1 KB).
+#define SCREEN_DRAW_LINES      16
 
 // ESP32-S3 SIMD fills / image copies, either driver. Default: on with the custom driver only.
 #define SCREEN_SIMD            (SCREEN_DRIVER == SCREEN_DRIVER_CUSTOM)

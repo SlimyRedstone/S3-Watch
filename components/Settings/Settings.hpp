@@ -191,6 +191,12 @@ public:
     static bool applyBluetooth();                      // handler(cfg.bluetooth.enabled)
     static volatile bool bluetooth_running;            // set by the BLE app while the stack is up
 
+    // Display > "Delete Wallpaper" (SettingsWallpaper.cpp). The wallpaper lives in main/ (wallpaper.cpp), which
+    // depends on Settings: main registers the eraser. Called after the user confirms, on a worker task with an
+    // internal-RAM stack, without the LVGL lock. true: no stored copy left.
+    using WallpaperEraser = bool (*)();
+    static void setWallpaperEraser(WallpaperEraser eraser);
+
     // Radio stacks, one change at a time: Wi-Fi start (its worker task) and
     // Bluetooth start / stop (BLE app). Started together, both pass their
     // internal RAM checks, then run out, and the BT controller asserts instead
@@ -232,7 +238,7 @@ public:
         uint16_t minor_num;
         uint16_t patch_num;
     };
-    static constexpr FirmwareVersion FW_VERSION = {0, 7, 4};    // installed firmware: bump on every release
+    static constexpr FirmwareVersion FW_VERSION = {0, 7, 5};    // installed firmware: bump on every release
     static FirmwareVersion getVersion() { return FW_VERSION; }
     static const char *getVersionText();                        // "v0.7.0"
 
@@ -255,11 +261,12 @@ public:
     static bool fetchLatestVersion(UpdateInfo &out, char *err, size_t err_len);
     // "Check for updates" button, on a worker thread, with message boxes:
     // Wi-Fi, version check, download to the SD card (/sdcard/.temp/, reused
-    // when already there), SHA-256 check, confirmation, install to the other
-    // OTA slot, restart. See SettingsUpgrade.cpp.
+    // when already there), SHA-256 check, Yes / No prompt, install to the
+    // other OTA slot, restart. See SettingsUpgrade.cpp.
     static void checkForUpdates();
-    // Update check, download or install running: ClockApp does not sleep
-    // (deep sleep would cut the download or the flash write).
+    // Update check, download or install running (not the prompt between
+    // them): ClockApp does not sleep (deep sleep would cut the download or
+    // the flash write).
     static bool isFirmwareBusy();
     // ---- Time, timezone, RTC (SettingsTime.cpp) ----
     // System time is UTC; local time = localtime_r() with TZ =
@@ -283,10 +290,10 @@ public:
     static bool timeFromRtc();
     // Set Clock panel: local wall time -> system time + RTC. False: RTC write failed.
     static bool setLocalTime(const struct tm &local);
-    // "Update Time and RTC" button: confirmation box, then Wi-Fi + NTP
+    // "Update Time and RTC" button: Yes / No prompt, then Wi-Fi + NTP
     // (cfg.time.ntp_server) on a worker thread; system time and RTC set.
     static void syncTimeNtp();
-    // NTP sync running (ClockApp: no sleep, the confirmation box waits).
+    // NTP sync worker running, after Yes (ClockApp: no sleep).
     static bool isTimeSyncBusy();
 
     // Station connected with an IP (= wifiStatus() == CONNECTED).

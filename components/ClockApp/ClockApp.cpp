@@ -7,7 +7,7 @@
  *   - Pixel shift every minute = OLED/AMOLED burn-in protection.
  *
  * Wake sources (polled at 50ms in _wake_poll, runs even when app is paused):
- *   - Touch indev press edge   -> wake / re-foreground.
+ *   - Touch indev press edge   -> wake (foreground only).
  *   - User button (GPIO0/BOOT) -> always wake / re-foreground / toggle AOD.
  *
  * Behavior matrix when wake event fires:
@@ -15,8 +15,7 @@
  *
  *     EVENT          FG+ACTIVE        FG+DIMMED        BG+launcher       BG+other app
  *     button click   toggle->DIMMED   wake->ACTIVE     re-foreground     re-foreground
- *     touch press    nothing          wake->ACTIVE     re-foreground     ignored (other
- *                                                                         app handles it)
+ *     touch press    nothing          wake->ACTIVE     ignored           ignored
  *
  *   Button click = released within FLASHLIGHT_LONG_PRESS_US; runs once no
  *   second press came within DOUBLE_CLICK_GAP_US of the release.
@@ -226,8 +225,8 @@ bool ClockApp::pause()
 {
     ESP_UTILS_LOGD("Pause (system) -> background; keep wake poll running");
     // App moves to background. Make sure backlight is on for whatever the
-    // foreground app draws. We KEEP _wake_poll running so we can re-foreground
-    // ourselves on touch/button.
+    // foreground app draws. We KEEP _wake_poll running so the button can
+    // re-foreground us (touches belong to the foreground app / launcher).
     enterActive();
     return true;
 }
@@ -1066,7 +1065,7 @@ void ClockApp::onWakeTimer(lv_timer_t *t)
         }
     }
     if (self->_flashlight_on) {
-        touch_press = false;   // the overlay takes the touches; no wake / re-foreground under it
+        touch_press = false;   // the overlay takes the touches; no wake under it
     }
 
     // ---- AXP2101 power key (PEKEY): software-timed long press ----
@@ -1110,22 +1109,11 @@ void ClockApp::onWakeTimer(lv_timer_t *t)
         }
     }
 
-    if (touch_press) {
-        if (fg) {
-            // In foreground: only react when DIMMED so we wake the screen.
-            // ACTIVE foreground touches are handled by LVGL natively.
-            if (self->_state == State::DIMMED) {
-                ESP_UTILS_LOGI("Touch wake (fg dimmed)");
-                self->wakeFromAnySource();
-            }
-        } else {
-            // Background: only steal focus when no other app is foreground
-            // ("no app is actually listening" = launcher visible).
-            if (self->isLauncherVisible()) {
-                ESP_UTILS_LOGI("Touch from launcher -> re-foreground ClockApp");
-                self->bringToForeground();
-            }
-        }
+    // Foreground and DIMMED only: wake the screen. In the background the touch
+    // belongs to the launcher / other app, like for any other app.
+    if (touch_press && fg && self->_state == State::DIMMED) {
+        ESP_UTILS_LOGI("Touch wake (fg dimmed)");
+        self->wakeFromAnySource();
     }
 }
 
@@ -1193,16 +1181,6 @@ bool ClockApp::isForeground() const
         return false;
     }
     return ctx->getManager().getActiveApp() == this;
-}
-
-bool ClockApp::isLauncherVisible() const
-{
-    auto *ctx = getSystemContext();
-    if (ctx == nullptr) {
-        return false;
-    }
-    // No app foreground = launcher / home is showing = no app is "listening".
-    return ctx->getManager().getActiveApp() == nullptr;
 }
 
 void ClockApp::bringToForeground()

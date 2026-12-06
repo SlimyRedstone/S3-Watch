@@ -19,15 +19,16 @@
  *      matches: used as is. Else (missing, another release, damaged): deleted,
  *      downloaded again (text + progress bar, size checked against file.size),
  *      then its SHA-256 checked; a mismatch deletes it.
- *   6. Wi-Fi released. Confirmation box (Install / Cancel) with the warning:
- *      do not switch the watch off, plug it in. No answer within
- *      CONFIRM_TIMEOUT_US = cancel. Cancel keeps the file for the next check.
- *   7. Install, on its own task (stack in internal RAM: flash writes). The
- *      file is read once; each block is hashed and written to the other OTA
- *      slot (esp_ota_write, erased as it goes). The SHA-256 of exactly what was
- *      written must equal the published one, else esp_ota_abort() and nothing
- *      changes. esp_ota_end() validates the image, the boot slot is switched,
- *      the file deleted, settings saved, restart.
+ *   6. Wi-Fi released, worker ended. create_confirm_prompt() (Yes / No) with
+ *      the warning: do not switch the watch off, plug it in. No keeps the file
+ *      for the next check. The watch may sleep while the prompt waits.
+ *   7. Yes: install, on its own task (stack in internal RAM: flash writes),
+ *      which also drives the progress box. The file is read once; each block
+ *      is hashed and written to the other OTA slot (esp_ota_write, erased as it
+ *      goes). The SHA-256 of exactly what was written must equal the published
+ *      one, else esp_ota_abort() and nothing changes. esp_ota_end() validates
+ *      the image, the boot slot is switched, the file deleted, settings saved,
+ *      restart.
  *
  * Power loss during step 7 before the slot switch: the running slot was never
  * written, the old firmware boots. The switch itself is the otadata write,
@@ -45,7 +46,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <new>
 #include <pthread.h>
 #include <sys/stat.h>
 
@@ -59,7 +59,6 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mbedtls/sha256.h"
 
@@ -80,14 +79,14 @@ constexpr int      IO_CHUNK           = 4096;          // download, hash and ins
 constexpr uint32_t WORKER_STACK       = 12 * 1024;     // TLS handshake + cJSON + stdio
 constexpr uint32_t INSTALL_STACK      = 8 * 1024;      // internal RAM: FAT read + flash write + settings save
 constexpr int64_t  PROGRESS_EVERY_US  = 500 * 1000;    // message box refresh
-constexpr int64_t  CONFIRM_TIMEOUT_US = 120LL * 1000 * 1000;   // no answer = cancel (the watch does not sleep meanwhile)
 constexpr uint32_t RESTART_DELAY_MS   = 3000;          // "installed" message on screen before the restart
 constexpr size_t   SHA256_LEN         = 32;
 constexpr const char *TEMP_DIR        = BSP_SD_MOUNT_POINT "/.temp";
 
-// One check/download/install at a time. True for the whole worker: ClockApp
-// does not sleep meanwhile (Settings::isFirmwareBusy()). Stays true after a
-// successful install, until the restart.
+// One check/download/install at a time. True for the whole worker and the
+// install, not while the install prompt waits: ClockApp does not sleep
+// meanwhile (Settings::isFirmwareBusy()). Stays true after a successful
+// install, until the restart.
 std::atomic<bool> s_busy{false};
 
 // ---------------------------------------------------------------------------
@@ -95,11 +94,10 @@ std::atomic<bool> s_busy{false};
 // ---------------------------------------------------------------------------
 using dialog::BOX_BAR;
 using dialog::BOX_CLOSE;
-using dialog::BOX_CONFIRM;
 
 bool ui_box(const char *title, const char *text, unsigned flags)
 {
-    return dialog::show(title, text, flags, "Install");     // only the install prompt has BOX_CONFIRM
+    return dialog::show(title, text, flags);
 }
 
 void ui_message(const char *title, const char *text)
@@ -444,42 +442,47 @@ bool download_firmware(const Settings::UpdateInfo &info, const char *path, char 
 // ---------------------------------------------------------------------------
 // Install (own task: its stack must be in internal RAM, flash is written)
 // ---------------------------------------------------------------------------
-struct InstallJob {
-    char              path[160];
-    uint8_t           sha256[SHA256_LEN];             // published hash
-    std::atomic<int>  percent{0};                     // read by the worker for the progress bar
-    char              err[160] = {0};
-    bool              ok = false;
-    SemaphoreHandle_t done = nullptr;                 // given once, then the job belongs to the worker
+// Verified file, set by the worker before the install prompt.
+struct Install {
+    char    path[160];
+    char    name[64];                                 // in TEMP_DIR
+    char    tag[sizeof(Settings::UpdateInfo::tag)];
+    uint8_t sha256[SHA256_LEN];                       // published hash
 };
+Install s_install;
 
-bool install_image(InstallJob &job)
+void install_text(char *out, size_t len, int percent)
+{
+    snprintf(out, len, "Installing %s\n%d %%\n\nDo NOT switch the watch off.", s_install.tag, percent);
+}
+
+bool install_image(char *err, size_t err_len)
 {
     const esp_partition_t *slot = esp_ota_get_next_update_partition(nullptr);
     if (slot == nullptr) {
-        snprintf(job.err, sizeof(job.err), "No OTA slot to install to (partition table).");
+        snprintf(err, err_len, "No OTA slot to install to (partition table).");
         return false;
     }
     struct stat st = {};
-    if (stat(job.path, &st) != 0 || st.st_size <= 0) {
-        snprintf(job.err, sizeof(job.err), "The firmware file is gone from the SD card.");
+    if (stat(s_install.path, &st) != 0 || st.st_size <= 0) {
+        snprintf(err, err_len, "The firmware file is gone from the SD card.");
         return false;
     }
     const int64_t size = (int64_t)st.st_size;
     if (size > (int64_t)slot->size) {
-        snprintf(job.err, sizeof(job.err), "Firmware too large: %lld KB, the slot holds %lu KB.",
+        snprintf(err, err_len, "Firmware too large: %lld KB, the slot holds %lu KB.",
                  (long long)(size / 1024), (unsigned long)(slot->size / 1024));
         return false;
     }
-    FILE *f = fopen(job.path, "rb");
+    FILE *f = fopen(s_install.path, "rb");
     if (f == nullptr) {
-        snprintf(job.err, sizeof(job.err), "Cannot open the firmware file on the SD card.");
+        snprintf(err, err_len, "Cannot open the firmware file on the SD card.");
         return false;
     }
     uint8_t *buf = io_buf_alloc();
     if (buf == nullptr) {
         fclose(f);
-        snprintf(job.err, sizeof(job.err), "Out of memory.");
+        snprintf(err, err_len, "Out of memory.");
         return false;
     }
     esp_ota_handle_t ota = 0;
@@ -487,55 +490,61 @@ bool install_image(InstallJob &job)
     if (e != ESP_OK) {
         fclose(f);
         heap_caps_free(buf);
-        snprintf(job.err, sizeof(job.err), "Cannot start the install (%s).", esp_err_to_name(e));
+        snprintf(err, err_len, "Cannot start the install (%s).", esp_err_to_name(e));
         return false;
     }
-    ESP_UTILS_LOGI("Installing %s (%lld bytes) to %s", job.path, (long long)size, slot->label);
+    ESP_UTILS_LOGI("Installing %s (%lld bytes) to %s", s_install.path, (long long)size, slot->label);
 
     // Hash exactly the bytes written: the file is not trusted between the
     // check and here.
     mbedtls_sha256_context ctx;
     mbedtls_sha256_init(&ctx);
     bool ok = (mbedtls_sha256_starts(&ctx, /*is224=*/0) == 0);
-    if (!ok) snprintf(job.err, sizeof(job.err), "SHA-256 computation failed.");
+    if (!ok) snprintf(err, err_len, "SHA-256 computation failed.");
     int64_t done = 0;
+    int shown = 0;
+    char text[128];
     while (ok) {
         const size_t n = fread(buf, 1, IO_CHUNK, f);
         if (n == 0) break;
         if (mbedtls_sha256_update(&ctx, buf, n) != 0) {
-            snprintf(job.err, sizeof(job.err), "SHA-256 computation failed.");
+            snprintf(err, err_len, "SHA-256 computation failed.");
             ok = false;
             break;
         }
         e = esp_ota_write(ota, buf, n);
         if (e != ESP_OK) {
             if (e == ESP_ERR_OTA_VALIDATE_FAILED) {
-                snprintf(job.err, sizeof(job.err), "The file is not a firmware image for this watch.");
+                snprintf(err, err_len, "The file is not a firmware image for this watch.");
             } else {
-                snprintf(job.err, sizeof(job.err), "Flash write failed (%s).", esp_err_to_name(e));
+                snprintf(err, err_len, "Flash write failed (%s).", esp_err_to_name(e));
             }
             ok = false;
             break;
         }
         done += (int64_t)n;
-        job.percent = percent_of(done, size);
+        const int p = percent_of(done, size);
+        if (p != shown) {
+            shown = p;
+            install_text(text, sizeof(text), p);
+            ui_progress(text, p);
+        }
     }
     const bool read_err = (ferror(f) != 0);
     fclose(f);
     heap_caps_free(buf);
     uint8_t digest[SHA256_LEN] = {0};
     if (ok && mbedtls_sha256_finish(&ctx, digest) != 0) {
-        snprintf(job.err, sizeof(job.err), "SHA-256 computation failed.");
+        snprintf(err, err_len, "SHA-256 computation failed.");
         ok = false;
     }
     mbedtls_sha256_free(&ctx);
     if (ok && (read_err || done != size)) {
-        snprintf(job.err, sizeof(job.err), "SD card read error (%lld of %lld bytes).", (long long)done,
-                 (long long)size);
+        snprintf(err, err_len, "SD card read error (%lld of %lld bytes).", (long long)done, (long long)size);
         ok = false;
     }
-    if (ok && memcmp(digest, job.sha256, SHA256_LEN) != 0) {
-        snprintf(job.err, sizeof(job.err), "The file changed since it was verified (SHA-256 mismatch).");
+    if (ok && memcmp(digest, s_install.sha256, SHA256_LEN) != 0) {
+        snprintf(err, err_len, "The file changed since it was verified (SHA-256 mismatch).");
         ok = false;
     }
     if (!ok) {
@@ -545,33 +554,59 @@ bool install_image(InstallJob &job)
 
     e = esp_ota_end(ota);                             // validates the whole image (header, segments, appended hash)
     if (e != ESP_OK) {
-        snprintf(job.err, sizeof(job.err), "The firmware image is not valid (%s).", esp_err_to_name(e));
+        snprintf(err, err_len, "The firmware image is not valid (%s).", esp_err_to_name(e));
         return false;
     }
     e = esp_ota_set_boot_partition(slot);
     if (e != ESP_OK) {
-        snprintf(job.err, sizeof(job.err), "Cannot select the new firmware (%s).", esp_err_to_name(e));
+        snprintf(err, err_len, "Cannot select the new firmware (%s).", esp_err_to_name(e));
         return false;
     }
     ESP_UTILS_LOGI("New firmware in %s, selected for the next boot", slot->label);
     return true;
 }
 
-void install_task(void *arg)
+void install_task(void *)
 {
-    auto *job = static_cast<InstallJob *>(arg);
-    job->ok = install_image(*job);
-    const bool ok = job->ok;
-    if (ok) {
-        remove(job->path);                            // installed: frees the SD card
+    char err[160] = {0};
+    char text[256];
+    if (install_image(err, sizeof(err))) {
+        remove(s_install.path);                       // installed: frees the SD card
         Settings::save();                             // a change still waiting for its debounce timer
-    }
-    xSemaphoreGive(job->done);                        // job belongs to the worker from here
-    if (ok) {
+        snprintf(text, sizeof(text), "Firmware %s installed.\nRestarting...", s_install.tag);
+        ui_box("Update installed", text, 0);
         vTaskDelay(pdMS_TO_TICKS(RESTART_DELAY_MS));
         esp_restart();
     }
+    snprintf(text, sizeof(text), "%s\n\nThe current firmware (%s) is unchanged.", err, Settings::getVersionText());
+    ui_message("Install failed", text);
+    s_busy = false;
     vTaskDelete(nullptr);
+}
+
+void install_confirmed()
+{
+    if (s_busy.exchange(true)) {
+        ESP_UTILS_LOGW("Firmware task already running: install ignored");
+        return;
+    }
+    char text[128];
+    install_text(text, sizeof(text), 0);
+    ui_box("Installing update", text, BOX_BAR);       // no close button: it runs to the end
+    if (xTaskCreatePinnedToCore(&install_task, "fw_install", INSTALL_STACK, nullptr, 4, nullptr, 0) != pdPASS) {
+        s_busy = false;
+        ui_message("Install failed", "Could not start the install task (internal RAM). Nothing was installed.");
+    }
+}
+
+void install_cancelled()
+{
+    char text[256];
+    snprintf(text, sizeof(text),
+             "Nothing was installed.\n\n"
+             "%s stays on the SD card (.temp/%s): the next check installs it without downloading it again.",
+             s_install.tag, s_install.name);
+    ui_message("Update cancelled", text);
 }
 
 // ---------------------------------------------------------------------------
@@ -585,7 +620,7 @@ void release_wifi(bool &wifi_held)
     }
 }
 
-// true: installed, the install task restarts the watch.
+// true: install prompt shown (s_busy released just before it); its answer goes on from there.
 bool run_update(bool &wifi_held)
 {
     char err[160] = {0};
@@ -719,72 +754,26 @@ bool run_update(bool &wifi_held)
         snprintf(power, sizeof(power), "Plug the watch in first.");
     }
     snprintf(text, sizeof(text),
-             "Firmware %s is downloaded and verified (installed: %s).\n\n"
-             "Installing takes about a minute, then the watch restarts.\n\n"
+             "Install firmware %s?\n\n"
+             "Downloaded and verified (installed: %s). Installing takes about a minute, then the watch restarts.\n\n"
              "Do NOT switch the watch off during the installation.\n"
              "Recommended: keep it plugged in. %s",
              info.tag, Settings::getVersionText(), power);
-    int choice = dialog::CHOICE_CANCEL;
-    if (ui_box("Install update?", text, BOX_CONFIRM | BOX_CLOSE)) {
-        choice = dialog::waitChoice(CONFIRM_TIMEOUT_US);
-    }
-    if (choice != dialog::CHOICE_OK) {
-        snprintf(text, sizeof(text),
-                 "Nothing was installed.\n\n"
-                 "%s stays on the SD card (.temp/%s): the next check installs it without downloading it again.",
-                 info.tag, name);
-        ui_message("Update cancelled", text);
-        return false;
-    }
-
-    // Install.
-    auto *job = new (std::nothrow) InstallJob();
-    if (job != nullptr) job->done = xSemaphoreCreateBinary();
-    if (job == nullptr || job->done == nullptr) {
-        delete job;
-        ui_message("Install failed", "Out of memory. Nothing was installed.");
-        return false;
-    }
-    strlcpy(job->path, path, sizeof(job->path));
-    memcpy(job->sha256, info.sha256, SHA256_LEN);
-
-    snprintf(text, sizeof(text), "Installing %s\n0 %%\n\nDo NOT switch the watch off.", info.tag);
-    ui_box("Installing update", text, BOX_BAR);       // no close button: it runs to the end
-    if (xTaskCreatePinnedToCore(&install_task, "fw_install", INSTALL_STACK, job, 4, nullptr, 0) != pdPASS) {
-        vSemaphoreDelete(job->done);
-        delete job;
-        ui_message("Install failed", "Could not start the install task (internal RAM). Nothing was installed.");
-        return false;
-    }
-    int shown = 0;
-    while (xSemaphoreTake(job->done, pdMS_TO_TICKS(200)) != pdTRUE) {
-        const int p = job->percent.load();
-        if (p != shown) {
-            shown = p;
-            snprintf(text, sizeof(text), "Installing %s\n%d %%\n\nDo NOT switch the watch off.", info.tag, p);
-            ui_progress(text, p);
-        }
-    }
-    const bool ok = job->ok;
-    if (ok) {
-        snprintf(text, sizeof(text), "Firmware %s installed.\nRestarting...", info.tag);
-        ui_box("Update installed", text, 0);
-    } else {
-        snprintf(text, sizeof(text), "%s\n\nThe current firmware (%s) is unchanged.", job->err,
-                 Settings::getVersionText());
-        ui_message("Install failed", text);
-    }
-    vSemaphoreDelete(job->done);
-    delete job;
-    return ok;
+    strlcpy(s_install.path, path, sizeof(s_install.path));
+    strlcpy(s_install.name, name, sizeof(s_install.name));
+    strlcpy(s_install.tag, info.tag, sizeof(s_install.tag));
+    memcpy(s_install.sha256, info.sha256, SHA256_LEN);
+    s_busy = false;                                   // until the answer: install_confirmed() takes it again
+    create_confirm_prompt(text, install_confirmed, install_cancelled);
+    return true;
 }
 
 void *update_worker(void *)
 {
     bool wifi_held = true;                            // the request made by checkForUpdates()
-    const bool restarting = run_update(wifi_held);
+    const bool prompted = run_update(wifi_held);
     release_wifi(wifi_held);
-    if (!restarting) s_busy = false;                  // installed: no sleep until the restart
+    if (!prompted) s_busy = false;                    // prompted: released before the prompt
     return nullptr;
 }
 

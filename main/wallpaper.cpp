@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include "esp32s3/rom/tjpgd.h"
 #include "miniz.h"
 
@@ -536,6 +537,10 @@ struct Header {
 
 static const esp_partition_t *s_part = nullptr;
 static uint16_t *s_px = nullptr;   // pixels on screen
+static lv_obj_t *s_target = nullptr;
+// Flash copy and screen: sync_task vs erase(). Taken before the LVGL lock, never inside it.
+static std::mutex s_mux;
+static bool s_erased = false;      // under s_mux: erase() ran, sync_task shows and stores nothing more
 
 static bool header_ok(const Header &h)
 {
@@ -592,11 +597,12 @@ static void flash_store(const uint16_t *px, const uint8_t sha[32])
     }
 }
 
-static void flash_clear()
+static esp_err_t flash_clear()
 {
-    if (s_part != nullptr) {
-        esp_partition_erase_range(s_part, header_sector(), s_part->size - header_sector());
+    if (s_part == nullptr) {
+        return ESP_OK;
     }
+    return esp_partition_erase_range(s_part, header_sector(), s_part->size - header_sector());
 }
 
 // Status bar: dark background only when the wallpaper under it is too bright for its white text.
@@ -684,46 +690,41 @@ static void show(lv_obj_t *target, uint16_t *px)
 static void sync_task(void *arg)
 {
     auto *target = static_cast<lv_obj_t *>(arg);
-    s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, PART_LABEL);
-    if (s_part != nullptr && s_part->size < HEADER_OFFSET + sizeof(Header)) {
-        ESP_LOGW(TAG, "Partition '%s' too small", PART_LABEL);
-        s_part = nullptr;
-    } else if (s_part == nullptr) {
-        ESP_LOGW(TAG, "No '%s' partition (table not flashed over USB?): SD card only", PART_LABEL);
-    }
-
     Header stored = {};
     uint16_t *px = nullptr;
-    const bool have = flash_load(stored, px);
-    if (px != nullptr) {
-        show(target, px);
-        ESP_LOGI("TIMING", "t_wallpaper=%lld us (flash)", esp_timer_get_time());
+    bool have;
+    {
+        std::lock_guard<std::mutex> lock(s_mux);
+        have = !s_erased && flash_load(stored, px);
+        if (px != nullptr) {
+            show(target, px);
+            ESP_LOGI("TIMING", "t_wallpaper=%lld us (flash)", esp_timer_get_time());
+        }
     }
 
-    if (esp_brookesia::apps::Settings::waitSdCard(SD_WAIT_MS)) {   // no card: the flash copy stays
-        bool found = false;
+    // No card, or a card without a picture: the flash copy stays (Settings > Display > Delete Wallpaper erases it).
+    if (esp_brookesia::apps::Settings::waitSdCard(SD_WAIT_MS)) {
         for (const char *name : NAMES) {
             char path[48];
             snprintf(path, sizeof(path), BSP_SD_MOUNT_POINT "/%s", name);
             uint8_t sha[32];
-            const int got = hash_file(path, sha);
-            found = found || got >= 0;
-            if (got <= 0) {
+            if (hash_file(path, sha) <= 0) {
                 continue;
             }
             if (have && memcmp(sha, stored.sha256, sizeof(sha)) == 0) {
                 break;   // unchanged
             }
             if ((px = decode_file(path)) != nullptr) {
+                std::lock_guard<std::mutex> lock(s_mux);
+                if (s_erased) {
+                    heap_caps_free(px);
+                    break;
+                }
                 show(target, px);
                 ESP_LOGI("TIMING", "t_wallpaper=%lld us (%s decoded)", esp_timer_get_time(), name);
                 flash_store(px, sha);
                 break;
             }
-        }
-        if (!found && have) {   // card without a picture: wallpaper removed
-            flash_clear();
-            show(target, nullptr);
         }
     }
     vTaskDelete(nullptr);
@@ -731,11 +732,35 @@ static void sync_task(void *arg)
 
 void load(lv_obj_t *target, lv_obj_t *status_bar)
 {
+    s_target = target;
     s_bar = status_bar;
+    s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, PART_LABEL);
+    if (s_part != nullptr && s_part->size < HEADER_OFFSET + sizeof(Header)) {
+        ESP_LOGW(TAG, "Partition '%s' too small", PART_LABEL);
+        s_part = nullptr;
+    } else if (s_part == nullptr) {
+        ESP_LOGW(TAG, "No '%s' partition (table not flashed over USB?): SD card only", PART_LABEL);
+    }
     // Core 0 at priority 1: idle time only, the SD card interrupt is there too.
     if (xTaskCreatePinnedToCore(sync_task, "wallpaper", 6 * 1024, target, 1, nullptr, 0) != pdPASS) {
         ESP_LOGW(TAG, "Task not created");
     }
+}
+
+bool erase()
+{
+    std::lock_guard<std::mutex> lock(s_mux);
+    s_erased = true;
+    const esp_err_t err = flash_clear();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Flash copy not erased (%s)", esp_err_to_name(err));
+        return false;
+    }
+    if (s_target != nullptr) {
+        show(s_target, nullptr);
+    }
+    ESP_LOGI(TAG, "Flash copy erased");
+    return true;
 }
 
 } // namespace wallpaper

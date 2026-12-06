@@ -13,6 +13,7 @@
 #endif
 #define ESP_UTILS_LOG_TAG "Boot"
 #include "esp_lib_utils.h"
+#include "draw/lv_image_decoder_private.h"
 #include "esp_heap_caps.h"
 #include "esp_ota_ops.h"
 #include "esp_pm.h"
@@ -20,6 +21,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include <cstring>
 #include <ctime>
 #include <functional>
 
@@ -128,6 +130,36 @@ static void configure_pm()
     }
 }
 
+// LVGL's TJPGD info callback keeps a 4 KB work buffer on the stack and is asked about every image first
+// (C arrays included): the 3.5 KB main task overflowed in phone->begin(). It only ever accepts JPEG files.
+static lv_image_decoder_info_f_t s_tjpgd_info = nullptr;
+
+static lv_result_t tjpgd_info_files_only(lv_image_decoder_t *dec, lv_image_decoder_dsc_t *dsc,
+                                         lv_image_header_t *header)
+{
+    if (dsc->src_type != LV_IMAGE_SRC_FILE) {
+        return LV_RESULT_INVALID;
+    }
+    const char *ext = lv_fs_get_ext(static_cast<const char *>(dsc->src));
+    if (strcmp(ext, "jpg") != 0 && strcmp(ext, "jpeg") != 0) {
+        return LV_RESULT_INVALID;
+    }
+    return s_tjpgd_info(dec, dsc, header);
+}
+
+// LVGL lock held.
+static void limit_tjpgd()
+{
+    for (lv_image_decoder_t *dec = lv_image_decoder_get_next(nullptr); dec != nullptr;
+         dec = lv_image_decoder_get_next(dec)) {
+        if (dec->name != nullptr && strcmp(dec->name, "TJPGD") == 0 && dec->info_cb != tjpgd_info_files_only) {
+            s_tjpgd_info = dec->info_cb;
+            lv_image_decoder_set_info_cb(dec, tjpgd_info_files_only);
+            return;
+        }
+    }
+}
+
 static bool lvgl_lock(int timeout_ms)
 {
     if (timeout_ms < 0) {
@@ -168,6 +200,9 @@ Phone *start()
     });
     core_join(screen_job);
     ESP_UTILS_CHECK_NULL_RETURN(disp, nullptr, "Start display failed");
+    bsp_display_lock(0);
+    limit_tjpgd();   // before any image is created
+    bsp_display_unlock();
     ESP_UTILS_LOGI("Screen driver: %s", screen_driver_name());
     ESP_LOGI("TIMING", "t_display=%lld us", esp_timer_get_time());
 
@@ -217,6 +252,7 @@ void uiReady(Phone *phone)
     auto &display = phone->getDisplay();
     lv_obj_t *area = display.getStatusBar()->getAreaObject(0);   // the bar's main object has no getter
     wallpaper::load(display.getMainScreenObject(), area != nullptr ? lv_obj_get_parent(area) : nullptr);
+    apps::Settings::setWallpaperEraser(&wallpaper::erase);
 }
 
 static void start_mem_info(Phone *phone)

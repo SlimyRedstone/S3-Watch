@@ -60,6 +60,14 @@ void action_application_clicked(lv_obj_t *item);          // create_list() row c
 
 // Developer > "Reboot Watch" button (LV_EVENT_CLICKED handler).
 void settings_reboot(lv_event_t *e);
+
+// Display > "Delete Wallpaper" button (LV_EVENT_CLICKED handler): confirmation, then the flash copy is erased.
+void delete_wallpaper_button(lv_event_t *e);
+
+// Modal "Yes" / "No" box, replaces the current Settings box (SettingsDialog.cpp). Any task. Exactly one function
+// is called, once, on the LVGL task: function_no also when the box is closed or replaced unanswered, or (calling
+// task) when it could not be shown. NULL: nothing called.
+void create_confirm_prompt(const char *text, void (*function_yes)(void), void (*function_no)(void));
 #ifdef __cplusplus
 }
 #endif

@@ -4,12 +4,7 @@
  */
 #include "SettingsDialog.hpp"
 
-#include <atomic>
-
 #include "bsp/esp-bsp.h"
-#include "esp_timer.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "lvgl.h"
 
 #ifdef ESP_UTILS_LOG_TAG
@@ -22,48 +17,79 @@ namespace esp_brookesia::apps::dialog {
 
 namespace {
 
+using Answer = void (*)(void);
+
 // All under the LVGL lock.
-lv_obj_t *s_box  = nullptr;                           // nullptr once the user closed it
-lv_obj_t *s_text = nullptr;                           // its text label
-lv_obj_t *s_bar  = nullptr;                           // its progress bar (BOX_BAR)
-std::atomic<int> s_choice{CHOICE_NONE};               // confirmation answer, read by waitChoice()
+lv_obj_t *s_box    = nullptr;                         // nullptr once closed, or answered (prompt)
+lv_obj_t *s_text   = nullptr;                         // its text label
+lv_obj_t *s_bar    = nullptr;                         // its progress bar (BOX_BAR)
+bool      s_prompt = false;                           // s_box is a prompt not answered yet
+Answer    s_yes    = nullptr;
+Answer    s_no     = nullptr;
+
+void call_answer(void *fn)
+{
+    reinterpret_cast<Answer>(fn)();
+}
 
 void box_deleted_cb(lv_event_t *e)
 {
-    if (lv_event_get_target_obj(e) == s_box) {
-        s_box  = nullptr;
-        s_text = nullptr;
-        s_bar  = nullptr;
-        int none = CHOICE_NONE;
-        s_choice.compare_exchange_strong(none, CHOICE_CANCEL);   // closed without an answer = cancel
+    if (lv_event_get_target_obj(e) != s_box) {
+        return;                                       // answered prompt, already detached
+    }
+    s_box  = nullptr;
+    s_text = nullptr;
+    s_bar  = nullptr;
+    if (s_prompt) {                                   // closed or replaced unanswered: no, after the current call
+        s_prompt = false;
+        if (s_no != nullptr) lv_async_call(call_answer, reinterpret_cast<void *>(s_no));
     }
 }
 
-// The box is not deleted here (inside its own event): the worker replaces it.
-void confirm_cb(lv_event_t *e)
+// Inside the button's own event: the box is detached and deleted later.
+void answer(lv_event_t *e, bool yes)
 {
-    int none = CHOICE_NONE;
-    s_choice.compare_exchange_strong(none, (int)(intptr_t)lv_event_get_user_data(e));
+    lv_obj_t *box = static_cast<lv_obj_t *>(lv_event_get_user_data(e));
+    if (box != s_box || !s_prompt) return;
+    const Answer fn = yes ? s_yes : s_no;
+    s_prompt = false;
+    s_box    = nullptr;
+    s_text   = nullptr;
+    s_bar    = nullptr;
+    lv_msgbox_close_async(box);
+    if (fn != nullptr) fn();
+}
+
+void yes_cb(lv_event_t *e) { answer(e, true); }
+void no_cb(lv_event_t *e) { answer(e, false); }
+
+// LVGL lock held. Replaces the current box. title nullptr: none.
+lv_obj_t *open_box(const char *title, const char *text)
+{
+    if (s_box != nullptr) {
+        lv_msgbox_close(s_box);                       // LV_EVENT_DELETE clears s_box / s_text / s_bar
+    }
+    lv_obj_t *box = lv_msgbox_create(nullptr);        // modal, on the top layer
+    if (box == nullptr) return nullptr;
+    lv_obj_set_width(box, lv_pct(86));
+    if (title != nullptr) lv_msgbox_add_title(box, title);
+    s_text = lv_msgbox_add_text(box, text);
+    lv_obj_add_event_cb(box, box_deleted_cb, LV_EVENT_DELETE, nullptr);
+    s_box = box;
+    return box;
 }
 
 } // namespace
 
-bool show(const char *title, const char *text, unsigned flags, const char *ok_label)
+bool show(const char *title, const char *text, unsigned flags)
 {
     ESP_UTILS_LOGI("%s: %s", title, text);
     if (!bsp_display_lock(2000)) {
         ESP_UTILS_LOGW("LVGL lock timeout, message not shown");
         return false;
     }
-    if (s_box != nullptr) {
-        lv_msgbox_close(s_box);                       // LV_EVENT_DELETE clears s_box / s_text / s_bar
-    }
-    s_choice = CHOICE_NONE;                           // after the close, which may have set CANCEL
-    lv_obj_t *box = lv_msgbox_create(nullptr);        // modal, on the top layer
+    lv_obj_t *box = open_box(title, text);
     if (box != nullptr) {
-        lv_obj_set_width(box, lv_pct(86));
-        lv_msgbox_add_title(box, title);
-        s_text = lv_msgbox_add_text(box, text);
         if (flags & BOX_BAR) {
             s_bar = lv_bar_create(lv_msgbox_get_content(box));   // content is a flex column: below the text
             if (s_bar != nullptr) {
@@ -72,15 +98,7 @@ bool show(const char *title, const char *text, unsigned flags, const char *ok_la
                 lv_bar_set_value(s_bar, 0, LV_ANIM_OFF);
             }
         }
-        if (flags & BOX_CONFIRM) {
-            lv_obj_t *b = lv_msgbox_add_footer_button(box, (ok_label != nullptr) ? ok_label : "OK");
-            if (b != nullptr) lv_obj_add_event_cb(b, confirm_cb, LV_EVENT_CLICKED, (void *)(intptr_t)CHOICE_OK);
-            b = lv_msgbox_add_footer_button(box, "Cancel");
-            if (b != nullptr) lv_obj_add_event_cb(b, confirm_cb, LV_EVENT_CLICKED, (void *)(intptr_t)CHOICE_CANCEL);
-        }
         if (flags & BOX_CLOSE) lv_msgbox_add_close_button(box);
-        lv_obj_add_event_cb(box, box_deleted_cb, LV_EVENT_DELETE, nullptr);
-        s_box = box;
     }
     bsp_display_unlock();
     return box != nullptr;
@@ -113,14 +131,27 @@ void close()
     bsp_display_unlock();
 }
 
-int waitChoice(int64_t timeout_us)
-{
-    const int64_t deadline = esp_timer_get_time() + timeout_us;
-    int choice;
-    while ((choice = s_choice.load()) == CHOICE_NONE && esp_timer_get_time() < deadline) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-    return (choice == CHOICE_OK) ? CHOICE_OK : CHOICE_CANCEL;
-}
-
 } // namespace esp_brookesia::apps::dialog
+
+void create_confirm_prompt(const char *text, void (*function_yes)(void), void (*function_no)(void))
+{
+    using namespace esp_brookesia::apps::dialog;
+    ESP_UTILS_LOGI("Prompt: %s", text);
+    lv_obj_t *box = nullptr;
+    if (bsp_display_lock(2000)) {
+        box = open_box(nullptr, text);
+        if (box != nullptr) {
+            lv_obj_add_event_cb(lv_msgbox_add_footer_button(box, "Yes"), yes_cb, LV_EVENT_CLICKED, box);
+            lv_obj_add_event_cb(lv_msgbox_add_footer_button(box, "No"), no_cb, LV_EVENT_CLICKED, box);
+            s_yes    = function_yes;
+            s_no     = function_no;
+            s_prompt = true;
+        }
+        bsp_display_unlock();
+    } else {
+        ESP_UTILS_LOGW("LVGL lock timeout, prompt not shown");
+    }
+    if (box == nullptr && function_no != nullptr) {
+        function_no();
+    }
+}

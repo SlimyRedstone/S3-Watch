@@ -12,7 +12,7 @@ installed into a launcher.
 - Waveshare ESP32-S3-Touch-AMOLED-2.06 board
 - A microSD card (required by the Recorder and by persisted settings). Optional:
   `background.png`, `.jpg` or `.bmp` at its root becomes the home screen wallpaper (copied to flash, kept
-  without the card; a card without the file removes it)
+  without the card; Settings > Display > Delete Wallpaper erases the copy)
 - Python 3 (used by the build to generate per-app UI symbols)
 
 ## Hardware
@@ -44,6 +44,8 @@ installed into a launcher.
 - **Settings** (WIP): manages watch parameters such as sleep timer, speaker
   volume, screen dimming and radio toggles. Config is stored on the SD card.
 - **RemoteNow** (scaffold): UI shell for an ESP-NOW remote, no radio logic yet.
+- **File Explorer**: browses the SD card (JSON files hidden). PNG, JPEG and BMP pictures up to 410x502 can be
+  previewed; other files show their size.
 
 ## Build and flash
 

@@ -35,6 +35,57 @@ lv_obj_t *Settings_root_page;
 } */
 
 
+// Value above the knob while the slider is pressed: LVGL lv_example_slider_3 (extended drawer), single value.
+#define SLIDER_VALUE_EXT_DRAW   50
+#define SLIDER_VALUE_GAP        10
+#define SLIDER_VALUE_PAD        4
+static void Settings_slider_value_cb(lv_event_t *e) {
+	lv_obj_t *obj = lv_event_get_target(e);
+	if (lv_event_get_code(e) == LV_EVENT_REFR_EXT_DRAW_SIZE) {
+		lv_event_set_ext_draw_size(e, SLIDER_VALUE_EXT_DRAW);
+		return;
+	}
+	if (!lv_obj_has_state(obj, LV_STATE_PRESSED)) return;
+
+	lv_area_t slider_area;
+	lv_obj_get_coords(obj, &slider_area);
+	const int32_t min   = lv_slider_get_min_value(obj);
+	const int32_t range = lv_slider_get_max_value(obj) - min;
+	const int32_t value = lv_slider_get_value(obj);
+	lv_area_t knob_area = slider_area;
+	knob_area.x1 += (range > 0) ? (lv_area_get_width(&slider_area) - 1) * (value - min) / range : 0;
+	knob_area.x2 = knob_area.x1;
+
+	char buf[16];
+	lv_snprintf(buf, sizeof(buf), "%d", (int)value);
+	const lv_font_t *font = lv_obj_get_style_text_font(obj, LV_PART_MAIN);
+	lv_point_t label_size;
+	lv_text_get_size(&label_size, buf, font, 0, 0, LV_COORD_MAX, 0);
+	lv_area_t label_area = { 0, 0, label_size.x - 1, label_size.y - 1 };
+	lv_area_align(&knob_area, &label_area, LV_ALIGN_OUT_TOP_MID, 0, -SLIDER_VALUE_GAP);
+	// Kept above the slider at both ends: the row clips what overflows it
+	if (label_area.x1 < slider_area.x1 + SLIDER_VALUE_PAD) lv_area_move(&label_area, slider_area.x1 + SLIDER_VALUE_PAD - label_area.x1, 0);
+	if (label_area.x2 > slider_area.x2 - SLIDER_VALUE_PAD) lv_area_move(&label_area, slider_area.x2 - SLIDER_VALUE_PAD - label_area.x2, 0);
+
+	lv_layer_t *layer = lv_event_get_layer(e);
+	// Bubble behind the value: it is drawn over the row's title
+	lv_area_t bubble = label_area;
+	lv_area_increase(&bubble, SLIDER_VALUE_PAD, SLIDER_VALUE_PAD / 2);
+	lv_draw_rect_dsc_t rect_dsc;
+	lv_draw_rect_dsc_init(&rect_dsc);
+	rect_dsc.bg_color = lv_obj_get_style_bg_color(obj, LV_PART_INDICATOR);
+	rect_dsc.radius   = SLIDER_VALUE_PAD + 2;
+	lv_draw_rect(layer, &rect_dsc, &bubble);
+
+	lv_draw_label_dsc_t label_dsc;
+	lv_draw_label_dsc_init(&label_dsc);
+	label_dsc.font       = font;
+	label_dsc.color      = lv_color_white();
+	label_dsc.text       = buf;
+	label_dsc.text_local = true;
+	lv_draw_label(layer, &label_dsc, &label_area);
+}
+
 static lv_obj_t *create_slider( lv_obj_t *parent, const char *icon, const char *txt, int32_t min, int32_t max, int32_t val) {
 	lv_obj_t *obj = create_text(parent, icon, txt, LV_MENU_ITEM_BUILDER_VARIANT_2);
 
@@ -43,6 +94,9 @@ static lv_obj_t *create_slider( lv_obj_t *parent, const char *icon, const char *
 	lv_slider_set_range(slider, min, max);
 	lv_slider_set_value(slider, val, LV_ANIM_OFF);
     lv_obj_add_event(slider, action_slider_changed, LV_EVENT_VALUE_CHANGED, NULL);
+	lv_obj_add_event_cb(slider, Settings_slider_value_cb, LV_EVENT_REFR_EXT_DRAW_SIZE, NULL);
+	lv_obj_add_event_cb(slider, Settings_slider_value_cb, LV_EVENT_DRAW_MAIN_END, NULL);
+	lv_obj_refresh_ext_draw_size(slider);
 
 	if (icon == NULL) {
 		lv_obj_add_flag(slider, LV_OBJ_FLAG_FLEX_IN_NEW_TRACK);
@@ -272,6 +326,8 @@ void Settings_create_screen_main() {
                 create_slider(section, LV_SYMBOL_SETTINGS, "Brightness (Light Sleep)", 1, 255, 80);
                 create_slider(section, LV_SYMBOL_SETTINGS, "Time before light sleep", 5, 30, 15);
                 create_slider(section, LV_SYMBOL_SETTINGS, "Time before deep sleep", 10, 60, 30);
+                create_h_separator(section);
+                create_button(section, "Delete Wallpaper", delete_wallpaper_button, 0);
             }
 
 

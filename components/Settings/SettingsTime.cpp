@@ -15,9 +15,9 @@
  * Clock.
  *
  * "Update Time and RTC" (BUTTON_UPDATE_TIME_RTC) -> Settings::syncTimeNtp():
- *   worker pthread (stack in PSRAM: no flash access; the RTC I2C buffers are
- *   static, never on that stack):
- *   1. confirmation box (Update / Cancel), no answer in 60 s = cancel;
+ *   1. create_confirm_prompt() (Yes / No). Yes starts a worker pthread (stack
+ *      in PSRAM: no flash access; the RTC I2C buffers are static, never on
+ *      that stack);
  *   2. requestWifi(), wait for the connection;
  *   3. SNTP (esp_netif_sntp) to settings.time.ntp_server: it sets the system
  *      time itself; up to NTP_TIMEOUT_MS;
@@ -58,7 +58,6 @@ namespace {
 
 constexpr uint32_t NTP_TIMEOUT_MS     = 20000;     // SNTP start delay (CONFIG_LWIP_SNTP_MAXIMUM_STARTUP_DELAY, 5 s) + DNS + answer
 constexpr uint32_t WORKER_STACK       = 6 * 1024;  // SNTP calls, LVGL text, stdio
-constexpr int64_t  CONFIRM_TIMEOUT_US = 60LL * 1000 * 1000;
 constexpr time_t   VALID_AFTER        = 1704067200;   // 2024-01-01 00:00 UTC: anything earlier is not a real time
 
 std::atomic<bool> s_busy{false};                    // NTP sync worker running
@@ -153,21 +152,8 @@ void run_time_sync()
 {
     char server[sizeof(Settings::cfg.time.ntp_server)];
     strlcpy(server, Settings::cfg.time.ntp_server, sizeof(server));
-    const char *tz = getenv("TZ");
     char err[128] = {0};
     char text[320];
-
-    snprintf(text, sizeof(text),
-             "Set the time from the internet?\n\n"
-             "The watch connects to Wi-Fi, asks %s (NTP) for the time and stores it in the RTC.\n\n"
-             "Timezone: %s",
-             server, (tz != nullptr) ? tz : SETTINGS_DEFAULT_TZ);
-    if (!dialog::show("Update time", text, dialog::BOX_CONFIRM | dialog::BOX_CLOSE, "Update") ||
-        dialog::waitChoice(CONFIRM_TIMEOUT_US) != dialog::CHOICE_OK) {
-        dialog::close();
-        ESP_UTILS_LOGI("NTP sync cancelled");
-        return;
-    }
 
     if (!Settings::requestWifi()) {
         dialog::message("Wi-Fi required", Settings::wifiStatusText());   // off, no network saved, or list invalid
@@ -221,6 +207,33 @@ void *time_worker(void *)
     run_time_sync();
     s_busy = false;
     return nullptr;
+}
+
+void time_confirmed()
+{
+    if (s_busy.exchange(true)) {
+        ESP_UTILS_LOGW("NTP sync already running");
+        return;
+    }
+    esp_pthread_cfg_t pc = esp_pthread_get_default_config();
+    pc.stack_size       = WORKER_STACK;
+    pc.prio             = 4;
+    pc.pin_to_core      = 0;                            // next to lwIP / the radio
+    pc.thread_name      = "time_sync";
+    pc.inherit_cfg      = false;
+    pc.stack_alloc_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;   // no flash access from this thread
+    esp_pthread_set_cfg(&pc);
+    pthread_t thread;
+    const int rc = pthread_create(&thread, nullptr, time_worker, nullptr);
+    esp_pthread_cfg_t def = esp_pthread_get_default_config();
+    esp_pthread_set_cfg(&def);                          // the LVGL task's later pthreads get defaults again
+
+    if (rc != 0) {
+        s_busy = false;
+        dialog::message("Update time", "Could not start the time sync task (memory).");
+        return;
+    }
+    pthread_detach(thread);
 }
 
 } // namespace
@@ -384,29 +397,18 @@ void Settings::syncTimeNtp()
         dialog::message("Update time", "A firmware update check is running: try again when it ends.");
         return;
     }
-    if (s_busy.exchange(true)) {
+    if (s_busy.load()) {
         ESP_UTILS_LOGW("NTP sync already running");
         return;
     }
-    esp_pthread_cfg_t pc = esp_pthread_get_default_config();
-    pc.stack_size       = WORKER_STACK;
-    pc.prio             = 4;
-    pc.pin_to_core      = 0;                            // next to lwIP / the radio
-    pc.thread_name      = "time_sync";
-    pc.inherit_cfg      = false;
-    pc.stack_alloc_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;   // no flash access from this thread
-    esp_pthread_set_cfg(&pc);
-    pthread_t thread;
-    const int rc = pthread_create(&thread, nullptr, time_worker, nullptr);
-    esp_pthread_cfg_t def = esp_pthread_get_default_config();
-    esp_pthread_set_cfg(&def);                          // the LVGL task's later pthreads get defaults again
-
-    if (rc != 0) {
-        s_busy = false;
-        dialog::message("Update time", "Could not start the time sync task (memory).");
-        return;
-    }
-    pthread_detach(thread);
+    const char *tz = getenv("TZ");
+    char text[320];
+    snprintf(text, sizeof(text),
+             "Set the time from the internet?\n\n"
+             "The watch connects to Wi-Fi, asks %s (NTP) for the time and stores it in the RTC.\n\n"
+             "Timezone: %s",
+             cfg.time.ntp_server, (tz != nullptr) ? tz : SETTINGS_DEFAULT_TZ);
+    create_confirm_prompt(text, time_confirmed, nullptr);
 }
 
 } // namespace esp_brookesia::apps

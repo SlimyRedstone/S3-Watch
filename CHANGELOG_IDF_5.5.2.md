@@ -552,7 +552,7 @@ Log: `Init static rx buffer size: 2212`, `malloc buffer fail`, `Expected to init
   `screen_enter_sleep()`, `screen_driver_name()`. Replaces `bsp_display_start_with_config()` + the draw-buffer block
   in `main.cpp`, `bsp_display_brightness_set()` / `bsp_display_backlight_off()` / `bsp_display_enter_sleep()` in
   `ClockApp.cpp` and `Settings.cpp` (the BSP ones do nothing with the custom driver).
-- `SCREEN_DRAW_LINES` (default 20): both drivers, two internal DMA buffers.
+- `SCREEN_DRAW_LINES` (default 20, now 16): both drivers, two internal DMA buffers.
 - Custom driver:
   - own SPI device: one queued transaction per command (opcode 0x02/0x32 + 24-bit address + data). esp_lcd sends
     5 blocking polling transfers per stripe (CASET, RASET, RAMWR), each first draining the DMA queue;
@@ -786,7 +786,7 @@ Log: `Init static rx buffer size: 2212`, `malloc buffer fail`, `Expected to init
   slack at 0x64800: magic, version, size, colour format, SHA-256 of the source file.
 - Boot: flash copy mmapped and copied to PSRAM (no decode, no SD card needed), shown at once. Then, card mounted:
   SHA-256 of `background.*` vs the stored one. Same: nothing else. Different: decoded, shown, written to flash.
-  Card without a picture: copy erased, plain colour. No card: copy kept. Undecodable picture: copy kept.
+  Card without a picture, no card, undecodable picture: copy kept (erased only from Settings, see below).
 - Write order: header sector erased first, rest erased, pixels, header last. A power cut at any step leaves no
   valid copy (never a half-written picture); the next boot with the card rewrites it.
 - Writing (only when the picture changes): ~400 KB erase + program, the UI stalls during flash operations.
@@ -812,6 +812,105 @@ Log: `Init static rx buffer size: 2212`, `malloc buffer fail`, `Expected to init
   at the end (also used for the progress bar when the server sends no length).
 - Watches on older firmware expect the old one-document format at `src_url`: they report "No version number" and
   must be updated over USB.
+
+### Settings sliders: value shown while pressed (`components/Settings/ui/screens.c`, hand-written)
+
+- From LVGL `lv_example_slider_3` (extended drawer), single-value version: `create_slider()` adds
+  `Settings_slider_value_cb` on `LV_EVENT_REFR_EXT_DRAW_SIZE` (50 px) and `LV_EVENT_DRAW_MAIN_END`. While pressed, the
+  value is drawn 10 px above the knob (knob x from min/max, not the example's fixed 0..100), in the row font (white),
+  on a rounded bubble in the slider's indicator colour (it overlaps the row title). Kept within the slider's width at
+  both ends, so the row does not clip it.
+
+### File Explorer app (`components/FileExplorer`, UI hand-written in `ui/screens.c|h`)
+
+- sdkconfig: `CONFIG_LV_USE_FS_STDIO=y` (letter 83 = `S:`, path `/sdcard`, no cache), `CONFIG_LV_USE_LODEPNG=y`,
+  `CONFIG_LV_USE_TJPGD=y` (BMP was already on). Not in `sdkconfig.defaults`.
+- Top-level `CMakeLists.txt`: LVGL's `jd_prepare` / `jd_decomp` renamed to `lv_tjpgd_jd_*` inside the LVGL target.
+  Without it they replace the ROM TJpgDec (`PROVIDE` in `esp32s3.rom.ld`) that `main/wallpaper.cpp` calls, with
+  another `JDEC` layout.
+- `lv_file_explorer` below the status bar (y = 50), dark, quick access bar hidden, header = current folder.
+  After each folder load the rows are tidied: no `.`, no `..` at the root, no `.json` file (any case), folders first,
+  then by name (case-insensitive), `.jpeg` with the picture icon. Empty card: one "Empty" row (`lv_table` cannot
+  have 0 rows: `LV_ASSERT_MALLOC` on `lv_realloc(…, 0)`).
+- Navigation is done here, not by the explorer's table handler (removed): in LVGL 9.2.2 `show_dir()` writes the
+  trailing `/` over the old terminator, so a path shorter than the previous one keeps stale bytes
+  (`S:/DCIM/2024/` -> up -> `S:/DCIM/2024`). The folder path is kept in `FileExplorer_path`.
+- Tap a picture (`.png`, `.jpg`, `.jpeg`, `.bmp`): size read from the header (`lv_image_decoder_get_info`). Over
+  410 x 502 -> "Too large to preview". Else "Loading..." then decoded once into an RGB565 canvas (black under
+  transparency), centred, caption name + size. The image cache is off, so a file source would be decoded again on
+  each redraw. The extension is lowercased in the path given to LVGL (its decoders match `png`/`jpg`/`bmp`
+  case-sensitively; FAT does not care).
+- Tap another file: name + size. Tap or back gesture closes the viewer; back goes up one folder, at the root it
+  closes the app. No card at start: "No SD card", retried every second.
+- Timers created after `run()` and the canvas buffer are freed in `LV_EVENT_DELETE` handlers (Brookesia only cleans
+  what was created during `run()`).
+
+### Settings > Display > "Delete Wallpaper" (`SettingsWallpaper.cpp`, new; `main/wallpaper.cpp`)
+
+- Replaces the automatic erase when the card has no `background.*`: the flash copy now stays until deleted here.
+- Button (`ui/screens.c`, `delete_wallpaper_button`, declared in `settings_ui_bridge.h`): `create_confirm_prompt()`
+  (see below). Yes: short task (`wp_delete`, 6 KB internal RAM, the erase writes to flash) -> eraser -> "Wallpaper
+  deleted." or "Could not erase the wallpaper from the flash.".
+- Settings cannot link against main/: `Settings::setWallpaperEraser()` hook, set to `wallpaper::erase` in
+  `boot::uiReady()`.
+- `wallpaper::erase()`: header sector erased (no valid copy left), plain background, status bar transparent. The SD
+  card is not touched: a `background.*` still on it is decoded and stored again at the next boot.
+- `std::mutex` between `erase()` and the boot sync task (flash copy, shown pixels). Taken before the LVGL lock, never
+  inside it: `erase()` runs on the worker task, not on the LVGL task. After an erase the sync task shows and stores
+  nothing more this boot. Partition lookup moved to `wallpaper::load()`.
+- Host test: 23 scenarios pass (card without picture keeps the copy; erase; after erase: no card, empty card, card
+  with a picture; erase without partition).
+
+### Settings: `create_confirm_prompt(text, function_yes, function_no)` (`SettingsDialog.cpp`)
+
+- One Yes / No prompt for every confirmation. C linkage, declared in `settings_ui_bridge.h` (also usable from
+  `ui/screens.c`). Same single modal box as `dialog::show()`: replaces the current box, no title. Any task.
+- Exactly one function called, once, on the LVGL task: Yes or No pressed (box detached, then deleted with
+  `lv_msgbox_close_async`, so the callback may open the next box at once); No also when the box is closed or
+  replaced unanswered (`lv_async_call`, after the current call). Not shown (LVGL lock timeout): No, on the calling
+  task. NULL: nothing called.
+- Replaced: NTP sync (`SettingsTime.cpp`), firmware install (`SettingsUpgrade.cpp`), Delete Wallpaper. Removed from
+  `dialog`: `BOX_CONFIRM`, `CHOICE_*`, `waitChoice()`, the OK label, the polling worker threads.
+- NTP: the prompt comes first, Yes starts the `time_sync` pthread. No: nothing.
+- Firmware: the worker ends at the prompt (`s_busy` released just before it). Yes: `install_confirmed()` takes
+  `s_busy` again, shows the progress box, starts `fw_install`, which now updates the progress itself (no more
+  `InstallJob`, semaphore, 200 ms polling). No: "Update cancelled", the file stays in `.temp`.
+- Behaviour change: no 60 s / 2 min timeout any more, and the busy flags are not held while a prompt waits: the watch
+  may sleep with the prompt open (deep sleep = reset = no install). Buttons read "Yes" / "No".
+
+### Boot loop with `CONFIG_LV_USE_TJPGD=y` (fix, `main/boot.cpp`)
+
+- Symptom: `TG1WDT_SYS_RST`, saved PC in `_DoubleExceptionVector` / `_xt_context_save`, reset during
+  `phone->begin()` (no `t_phone` log).
+- Cause: LVGL 9.2.2 `lv_tjpgd.c` `decoder_info()` has `uint8_t workb[4096]` + `JDEC` on the stack: `entry a1, 0x10b0`
+  (4272 B), reserved even for C-array images. TJPGD is created last in `lv_init()`, so it is the head of the decoder
+  list and is asked first about every image. The main task (3584 B) creates the Brookesia icons: overflow.
+  `settings_sd` (6144 B, SD status bar icon) was close too.
+- Fix: after the display starts (LVGL lock held, before any image), `limit_tjpgd()` swaps TJPGD's `info_cb` for a
+  wrapper (32 B frame) that only passes `.jpg` / `.jpeg` file sources to it. Same result as before: without
+  `LV_USE_FS_MEMFS` TJPGD never accepts a C array. JPEG previews still call it, on the LVGL task (16 KB) and the draw
+  threads (8 KB).
+- Not the cause: the `jd_*` rename (ROM symbols checked in the ELF), the wallpaper task (starts after `phone->begin()`).
+
+### `Wi-Fi not started: internal RAM 56371 free / 38912 max block (need 57344 / 16384)` (internal RAM freed)
+
+- Blocked by our own start check (56 KB), 973 B short. Wi-Fi DMA buffers cannot go to PSRAM: internal RAM freed.
+- `CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY=y` (`sdkconfig` only, like the other BT options): BT controller code moves from
+  IRAM/ROM to flash (`libbtdm_app_flash.a`), 17 KB of `.iram0.text` in the last map, over 20 KB per Espressif.
+  Cost: its interrupt is no longer IRAM, so BLE pauses during flash erase/write (OTA install, wallpaper store, NVS);
+  flash auto-suspend is off. Watch for BLE drops while one of those runs.
+- `SCREEN_DRAW_LINES` 20 -> 16: two 13.1 KB DMA buffers instead of 16.4 KB, 6.5 KB back. More flushes per frame.
+- `SettingsWifi.cpp`: heap local-minimum monitor from `radio_start()` to `radio_stop()`, logged at radio off:
+  `Wi-Fi session: internal RAM A at start, lowest B (peak use N)`. Whole-system low point while the radio was on
+  (BLE, LVGL included): use it to tune `WIFI_MIN_INTERNAL_FREE`. Check unchanged (56 KB / 16 KB).
+
+### Clock: leaving it by swipe no longer bounces back on the next touch (fix, `ClockApp.cpp`)
+
+- Cause: the wake poll (`onWakeTimer`, runs while paused) re-foregrounded the Clock on any touch while the launcher
+  showed (`isLauncherVisible()`). Swipe home from the Clock -> first touch on the launcher -> back to the Clock.
+- Now: touch only wakes the Clock when it is foreground and DIMMED. In the background, touches belong to the launcher /
+  other app, like every app. `isLauncherVisible()` removed (no other user).
+- Unchanged: the user button still re-foregrounds the Clock from anywhere (its dedicated key).
 
 ## 5. What to do now
 

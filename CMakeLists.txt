@@ -17,3 +17,9 @@ set(CMAKE_NINJA_FORCE_RESPONSE_FILE ON)
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(esp-brookesia)
+
+# LVGL's TJPGD (CONFIG_LV_USE_TJPGD, File Explorer previews) defines jd_prepare / jd_decomp. Those would replace
+# the ESP32-S3 ROM TJpgDec used by main/wallpaper.cpp (ROM linker script: PROVIDE, other JDEC layout).
+# Renamed inside LVGL only.
+idf_component_get_property(lvgl_lib lvgl__lvgl COMPONENT_LIB)
+target_compile_definitions(${lvgl_lib} PRIVATE jd_prepare=lv_tjpgd_jd_prepare jd_decomp=lv_tjpgd_jd_decomp)
