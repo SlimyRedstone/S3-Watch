@@ -1,6 +1,5 @@
 #include "Podometer.hpp"
 
-#include "ClockApp.hpp"
 #include "Settings.hpp"
 
 #ifdef ESP_UTILS_LOG_TAG
@@ -716,8 +715,8 @@ namespace {
 
 		// Wake source 3 = Smart Shutdown timer (Settings > Display), when on.
 		// handleUlpWakeAndSleep() takes that wake.
-		esp_brookesia::apps::ClockApp::smartShutdownArm(
-				esp_brookesia::apps::ClockApp::SLEEPER_ULP);
+		esp_brookesia::apps::Settings::smartShutdownArm(
+				esp_brookesia::apps::Settings::SLEEPER_ULP);
 
 		// Keep RTC peripheral domain alive — ULP needs it.
 		esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
@@ -726,7 +725,7 @@ namespace {
 		// and the PMU is reachable. start_ulp() below moves SCL/SDA into the RTC
 		// mux for the bit-bang, and once that happens every driver-based I2C
 		// transfer NACKs -- including the ones this call needs.
-		esp_brookesia::apps::ClockApp::powerDownForUlpSleep(POD_SLEEP_DROP_RAILS);
+		esp_brookesia::apps::Settings::powerDownForUlpSleep(POD_SLEEP_DROP_RAILS);
 
 		// Now hand the pins over and start counting. Kept as late as possible so
 		// the window where other tasks can collide with the RTC-muxed bus is
@@ -930,11 +929,11 @@ namespace esp_brookesia::apps {
 		}
 
 #if POD_OWNS_DEEP_SLEEP
-		// Take over how the watch sleeps. ClockApp's default is a full PMU
+		// Take over how the watch sleeps. Settings' default is a full PMU
 		// shutdown, which cuts the rail the RTC domain and the ULP run on --
 		// with that path nothing can be counted while the watch is "asleep",
 		// and RTC memory (including the autostart flag) is wiped every time.
-		ClockApp::setDeepSleepHandler(&Podometer::enterDeepSleepWithUlp);
+		Settings::setDeepSleepHandler(&Podometer::enterDeepSleepWithUlp);
 #endif
 
 		s_bg_ready = true;
@@ -979,7 +978,7 @@ namespace esp_brookesia::apps {
 		ulp_riscv_halt();
 
 		// A pad hold applied before deep sleep stays latched after wake until
-		// it is explicitly released. ClockApp::enterDeepSleep() turns the
+		// it is explicitly released. The GPIO0 deep sleep (SettingsPower.cpp) turns the
 		// global hold on and nothing ever turned it back off, so every pad
 		// came back latched and gpio_config() calls silently did nothing.
 		gpio_deep_sleep_hold_dis();
@@ -1137,7 +1136,7 @@ namespace esp_brookesia::apps {
 
 	bool Podometer::handleUlpWakeAndSleep() {
 		// ULP batch, or the Smart Shutdown timer armed in enter_deep_sleep_internal().
-		const bool ss_timer = ClockApp::wokeFromSmartShutdownTimer(ClockApp::SLEEPER_ULP);
+		const bool ss_timer = Settings::wokeFromSmartShutdownTimer(Settings::SLEEPER_ULP);
 		if (!wokeFromUlpBatch() && !ss_timer) return false;
 
 		// The user may have hit the button in the moment between the ULP
@@ -1163,7 +1162,7 @@ namespace esp_brookesia::apps {
 		// Smart Shutdown: deadline passed, on battery -> PMU power-off, does
 		// not return. Steps are in NVS by now. Checked on ULP wakes too: the
 		// timer can land a little late or early.
-		ClockApp::smartShutdownIfDue();
+		Settings::smartShutdownIfDue();
 
 		ESP_UTILS_LOGI("%s, returning to sleep without waking the screen",
 			ss_timer ? "Smart Shutdown not due" : "ULP batch folded in");

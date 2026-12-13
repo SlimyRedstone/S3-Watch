@@ -36,7 +36,7 @@ idf_component_register(
     INCLUDE_DIRS
         ${CMAKE_CURRENT_LIST_DIR}
         ${CMAKE_CURRENT_LIST_DIR}/ui
-    REQUIRES driver fatfs json nvs_flash esp_hw_support ulp Settings ClockApp
+    REQUIRES driver fatfs json nvs_flash esp_hw_support ulp Settings
     WHOLE_ARCHIVE
 )
 

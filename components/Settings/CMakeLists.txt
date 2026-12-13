@@ -13,10 +13,12 @@ idf_component_register(
         ${CMAKE_CURRENT_LIST_DIR}/ui
         ${CMAKE_CURRENT_LIST_DIR}/icon
     REQUIRES driver esp_hw_support esp_timer XPowersLib json fatfs bsp_extra Screen
+             UserButton                                           # click, sleep / wake-up (SettingsPower.cpp)
              esp_http_client esp-tls mbedtls esp_netif pthread   # firmware update check (SettingsUpgrade.cpp)
              app_update                                           # firmware install: esp_ota_* (SettingsUpgrade.cpp)
              esp_wifi esp_event                                   # Wi-Fi station (SettingsWifi.cpp)
              nvs_flash                                            # settings copy in flash (Settings.cpp)
+    PRIV_REQUIRES esp_pm                                          # CPU frequency cap (SettingsPower.cpp)
     WHOLE_ARCHIVE   # Keep static plugin registrar linked.
 )
 

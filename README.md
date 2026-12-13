@@ -12,7 +12,8 @@ installed into a launcher.
 - Waveshare ESP32-S3-Touch-AMOLED-2.06 board
 - A microSD card (required by the Recorder and by persisted settings). Optional:
   `background.png`, `.jpg` or `.bmp` at its root becomes the home screen wallpaper (copied to flash, kept
-  without the card; Settings > Display > Delete Wallpaper erases the copy)
+  without the card; File Explorer can set any picture instead; Settings > Display > Delete Wallpaper erases the
+  copy)
 - Python 3 (used by the build to generate per-app UI symbols)
 
 ## Hardware
@@ -27,14 +28,18 @@ installed into a launcher.
 
 ## Apps
 
-- **Clock**: the default app. Shows time and date pulled from the on-board
-  RTC, and drives the power ladder (active, dimmed AOD, light sleep, deep
-  sleep) based on idle time.
+- **Clock**: the default (home) app. Shows time ("16:53"), date ("Mon, 01 Jan 2026")
+  and battery ("69%"). BOOT button: 2-press or 0,6 s hold = flashlight page (next
+  press: off), 4-press in the Clock = discrete recording on (red LED on the clock
+  page; the screen sleeps as usual, the watch stays awake at 80 MHz until it stops), 2-press
+  in the Clock while it records = recording off.
 - **Podometer**: counts steps and tracks progress against an adjustable
   daily goal. Uses the ULP RISC-V co-processor so counting continues while
   the watch is in deep sleep. Steps and goal persist in NVS.
 - **Recorder**: records speech to the SD card as 16-bit mono WAV at 44.1 kHz,
   with a live FFT visualizer. Recordings are listed and can be replayed.
+  Also started / stopped from the Clock (BOOT 4-press) without opening the app.
+  SD writes go through a 1.5 s buffer, so card stalls don't cut the audio.
 - **Flashlight**: full-screen white or red light.
 - **BLE Mouse**: acts as a Bluetooth LE trackpad to control a computer from
   afar. NimBLE HID over GATT.
@@ -43,9 +48,19 @@ installed into a launcher.
   connection owned by BLE Mouse.
 - **Settings** (WIP): manages watch parameters such as sleep timer, speaker
   volume, screen dimming and radio toggles. Config is stored on the SD card.
+  Also runs the power ladder from the idle time: Clock dimmed (AOD) after 5 s,
+  light sleep, deep sleep. After any wake-up the Clock is shown 6 s, then the
+  watch goes back to deep sleep if nothing was touched or pressed. BOOT 1 press =
+  AOD on/off (other app: back to the Clock), power key 1,5 s = deep sleep, Smart
+  Shutdown.
 - **RemoteNow** (scaffold): UI shell for an ESP-NOW remote, no radio logic yet.
 - **File Explorer**: browses the SD card (JSON files hidden). PNG, JPEG and BMP pictures up to 410x502 can be
-  previewed; other files show their size.
+  previewed; other files show their size. Swipe left / right in the viewer for the next / previous picture of the
+  folder (carousel, around the ends), swipe up to close it. "Set as wallpaper" on a picture (larger ones too) makes it the home screen
+  wallpaper.
+- **Calculator**: + - x / with x and / first, "," for decimals, numbers grouped by spaces (1 234 567,89).
+  Results from 1 000 000 and below 0,001 use metric prefixes, two decimals max (1,23M, 500u; f to E).
+  "C": last character, held: everything. "=": result, which the next operator continues at full precision.
 
 ## Build and flash
 
@@ -117,6 +132,10 @@ idf.py fullclean && idf.py build
 
 The app then appears in the launcher on its own, with no registration code
 to write by hand.
+
+Its icon goes after the apps listed in `APP_ORDER[]` (`main/main.cpp`); add its
+registered name there to place it. The launcher's first page stays empty (wallpaper
+only), icons start on the second page.
 
 #### EEZ symbol prefixing
 

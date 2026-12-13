@@ -67,10 +67,10 @@
 
 /* Who owns the watch's sleep.
  *
- * 1 = the Podometer installs a handler on ClockApp so the watch uses real
+ * 1 = the Podometer installs a handler on Settings so the watch uses real
  *     ESP32-S3 deep sleep. The RTC domain stays powered, so the ULP keeps
  *     counting. Costs roughly 100-200 uA of standby current.
- * 0 = leave ClockApp's default, a full AXP2101 shutdown. Lowest possible
+ * 0 = leave Settings' default, a full AXP2101 shutdown. Lowest possible
  *     standby current, but every rail dies, so the ULP stops and no steps
  *     are counted while the watch is off.
  */

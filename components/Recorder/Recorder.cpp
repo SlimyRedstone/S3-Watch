@@ -4,6 +4,7 @@
 	#undef ESP_UTILS_LOG_TAG
 #endif
 #define ESP_UTILS_LOG_TAG "Recorder"
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -48,15 +49,26 @@ namespace {
 #define SAMPLE_RATE 44100
 #define FFT_N				1024
 #define BARS				32
+#define RING_SAMPLES	(64 * 1024)	// ~1.5 s of mono audio in PSRAM, power of 2
+#define CHUNK_SAMPLES (4 * 1024)	// 8 KB per SD write
 
 	static volatile bool s_recording = false;
 	static volatile bool s_playing	 = false;
+	static std::atomic<bool> s_capturing{false};	// cleared by rec_task after its last push
 	static TaskHandle_t s_rec_task	 = nullptr;
+	static TaskHandle_t s_writer_task = nullptr;
 	static FILE *s_wav							 = nullptr;
 	static uint32_t s_data_bytes		 = 0;
+	static int16_t *s_ring					 = nullptr;
+	static int16_t *s_chunk					 = nullptr;	// internal DMA: no bounce buffer in the SD driver
+	static std::atomic<uint32_t> s_ring_head{0};	// rec_task only
+	static std::atomic<uint32_t> s_ring_tail{0};	// writer_task only
+	static uint32_t s_lost_samples	 = 0;
 	static int64_t s_rec_start_us		 = 0;
 	static char s_selected_path[160] = "";
 	static bool s_audio_inited			 = false;
+	static bool s_cpu_capped				 = false;	// discrete startRecording(): undone by stop_recording()
+	static volatile bool s_spectrum	 = true;	// FFT per block; false for a discrete recording
 
 	// PSRAM: 12 KB that used to sit in internal SRAM for the whole uptime, even with the app closed
 	EXT_RAM_BSS_ATTR __attribute__((aligned(16))) static float s_fft_wind[FFT_N];
@@ -125,15 +137,74 @@ namespace {
 	}
 
 	// ---------------------------------------------------------------------------
-	// Recording task: I2S read -> downmix -> WAV write -> FFT
+	// Ring buffer: rec_task -> writer_task (single producer, single consumer)
+	// ---------------------------------------------------------------------------
+	static uint32_t ring_used() {
+		return s_ring_head.load(std::memory_order_acquire)
+				 - s_ring_tail.load(std::memory_order_acquire);
+	}
+
+	static void ring_push(const int16_t *src, uint32_t n) {
+		uint32_t head = s_ring_head.load(std::memory_order_relaxed);
+		if (RING_SAMPLES - (head - s_ring_tail.load(std::memory_order_acquire)) < n) {
+			s_lost_samples += n;	 // SD card too slow: drop the block
+			return;
+		}
+		uint32_t pos	 = head % RING_SAMPLES;
+		uint32_t first = RING_SAMPLES - pos < n ? RING_SAMPLES - pos : n;
+		memcpy(s_ring + pos, src, first * sizeof(int16_t));
+		memcpy(s_ring, src + first, (n - first) * sizeof(int16_t));
+		s_ring_head.store(head + n, std::memory_order_release);
+	}
+
+	static uint32_t ring_pop(int16_t *dst, uint32_t max) {
+		uint32_t tail = s_ring_tail.load(std::memory_order_relaxed);
+		uint32_t n		= s_ring_head.load(std::memory_order_acquire) - tail;
+		if (n > max) n = max;
+		uint32_t pos	 = tail % RING_SAMPLES;
+		uint32_t first = RING_SAMPLES - pos < n ? RING_SAMPLES - pos : n;
+		memcpy(dst, s_ring + pos, first * sizeof(int16_t));
+		memcpy(dst + first, s_ring, (n - first) * sizeof(int16_t));
+		s_ring_tail.store(tail + n, std::memory_order_release);
+		return n;
+	}
+
+	static void free_rec_buffers() {
+		heap_caps_free(s_ring);
+		heap_caps_free(s_chunk);
+		s_ring	= nullptr;
+		s_chunk = nullptr;
+	}
+
+	// ---------------------------------------------------------------------------
+	// Writer task: ring -> WAV, in CHUNK_SAMPLES blocks; drains and exits once capture ends
+	// ---------------------------------------------------------------------------
+	static void writer_task(void *) {
+		for (;;) {
+			ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+			bool last = !s_capturing.load();	 // read before draining: nothing is pushed after
+			while (ring_used() >= (last ? 1u : (uint32_t)CHUNK_SAMPLES)) {
+				uint32_t n = ring_pop(s_chunk, CHUNK_SAMPLES);
+				size_t w	 = fwrite(s_chunk, sizeof(int16_t), n, s_wav);
+				s_data_bytes += (uint32_t)(w * sizeof(int16_t));
+			}
+			if (last) break;
+		}
+		s_writer_task = nullptr;
+		vTaskDelete(NULL);
+	}
+
+	// ---------------------------------------------------------------------------
+	// Recording task: I2S read -> downmix -> ring -> FFT
 	// ---------------------------------------------------------------------------
 	static void rec_task(void *) {
 		int16_t *raw = (int16_t *)heap_caps_aligned_alloc(
 				16, FFT_N * 2 * sizeof(int16_t), MALLOC_CAP_DMA);
 		int16_t *mono = (int16_t *)heap_caps_aligned_alloc(
 				16, FFT_N * sizeof(int16_t), MALLOC_CAP_INTERNAL);
-		float *audio = (float *)heap_caps_aligned_alloc(
-				16, FFT_N * sizeof(float), MALLOC_CAP_INTERNAL);
+		float *audio = s_spectrum ? (float *)heap_caps_aligned_alloc(
+											 16, FFT_N * sizeof(float), MALLOC_CAP_INTERNAL)
+															: nullptr;
 
 		while (s_recording) {
 			size_t bytes_read = 0;
@@ -151,16 +222,17 @@ namespace {
 				int32_t m = (l + r) / 2;
 				if (m > 32767) m = 32767;
 				if (m < -32768) m = -32768;
-				mono[i]	 = (int16_t)m;
-				audio[i] = (float)m / 32768.0f;
+				mono[i] = (int16_t)m;
 			}
+
+			ring_push(mono, (uint32_t)frames);
+			TaskHandle_t writer = s_writer_task;
+			if (writer) xTaskNotifyGive(writer);
+			if (!audio) continue;
+
+			for (int i = 0; i < frames; i++) audio[i] = (float)mono[i] / 32768.0f;
 			// Pad if short
 			for (int i = frames; i < FFT_N; i++) audio[i] = 0.0f;
-
-			if (s_wav) {
-				size_t w = fwrite(mono, sizeof(int16_t), frames, s_wav);
-				s_data_bytes += (uint32_t)(w * sizeof(int16_t));
-			}
 
 			dsps_mul_f32(audio, s_fft_wind, audio, FFT_N, 1, 1, 1);
 			for (int i = 0; i < FFT_N; i++) {
@@ -185,6 +257,9 @@ namespace {
 		free(raw);
 		free(mono);
 		free(audio);
+		s_capturing = false;
+		TaskHandle_t writer = s_writer_task;	// same core, lower priority: cannot exit before this
+		if (writer) xTaskNotifyGive(writer);
 		s_rec_task = nullptr;
 		vTaskDelete(NULL);
 	}
@@ -194,6 +269,14 @@ namespace {
 	// ---------------------------------------------------------------------------
 	static bool start_recording() {
 		if (s_recording || !sd_ready()) return false;
+
+		s_ring	= (int16_t *)heap_caps_malloc(RING_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+		s_chunk = (int16_t *)heap_caps_malloc(
+				CHUNK_SAMPLES * sizeof(int16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+		if (!s_ring || !s_chunk) {
+			free_rec_buffers();
+			return false;
+		}
 
 		mkdir(REC_DIR, 0775);
 
@@ -208,29 +291,50 @@ namespace {
 				tm.tm_sec);
 
 		s_wav = fopen(path, "wb");
-		if (!s_wav) return false;
+		if (!s_wav) {
+			free_rec_buffers();
+			return false;
+		}
 		write_wav_header(s_wav, SAMPLE_RATE, 0);
 		s_data_bytes	 = 0;
+		s_lost_samples = 0;
+		s_ring_head		 = 0;
+		s_ring_tail		 = 0;
 		s_rec_start_us = esp_timer_get_time();
 
 		bsp_extra_codec_set_fs(SAMPLE_RATE, 16, I2S_SLOT_MODE_STEREO);
 
 		s_recording = true;
-		// Core 0: audio capture + FFT stay off the LVGL core.
-		xTaskCreatePinnedToCore(rec_task, "rec", 16 * 1024, NULL, 2, &s_rec_task, 0);
+		s_capturing = true;
+		esp_brookesia::apps::Settings::holdAwake();   // no light / deep sleep, the panel still dims
+		// Core 0: capture, FFT and SD writes stay off the LVGL core. Writer first: rec_task notifies it.
+		xTaskCreatePinnedToCore(writer_task, "rec_wr", 4 * 1024, NULL, 1, &s_writer_task, 0);
+		xTaskCreatePinnedToCore(rec_task, "rec", 8 * 1024, NULL, 2, &s_rec_task, 0);
 		return true;
 	}
 
 	static void stop_recording() {
 		if (!s_recording) return;
 		s_recording = false;
+		esp_brookesia::apps::Settings::releaseAwake();
+		if (s_cpu_capped) {
+			s_cpu_capped = false;
+			esp_brookesia::apps::Settings::capCpuFrequency(0);
+		}
 		while (s_rec_task != nullptr) vTaskDelay(pdMS_TO_TICKS(10));
+		s_capturing = false;	 // rec_task never started
+		while (s_writer_task != nullptr) vTaskDelay(pdMS_TO_TICKS(10));
+		s_spectrum = true;   // after the task: the next recording's default
 		if (s_wav) {
 			write_wav_header(s_wav, SAMPLE_RATE, s_data_bytes);
 			fflush(s_wav);
 			fclose(s_wav);
 			s_wav = nullptr;
 		}
+		if (s_lost_samples)
+			ESP_UTILS_LOGW("SD card too slow, %lu ms of audio dropped",
+										 (unsigned long)((uint64_t)s_lost_samples * 1000 / SAMPLE_RATE));
+		free_rec_buffers();
 		s_led_brightness = 0;
 		if (Recorder_objects.record_led)
 			lv_led_set_brightness(Recorder_objects.record_led, 0);
@@ -518,10 +622,10 @@ namespace esp_brookesia::apps {
 		Recorder_ui_init();
 		ensure_audio_init();
 
-		// Initial UI state.
+		// Initial UI state. A recording may run already (Recorder::startRecording()).
 		if (Recorder_objects.record_led)
 			lv_led_set_brightness(Recorder_objects.record_led, 0);
-		set_var_record_button_text("Record");
+		set_var_record_button_text(s_recording ? "Stop" : "Record");
 		set_var_play_button_text("Play");
 		set_var_playback_time_text("Duration: 00:00:00");
 		set_var_record_time_text("Duration: 00:00:00");
@@ -546,8 +650,35 @@ namespace esp_brookesia::apps {
 			bsp_extra_codec_dev_stop();
 			s_playing = false;
 		}
+		// Screens deleted after this: no dangling pointers for startRecording() / stopRecording().
+		memset(&Recorder_objects, 0, sizeof(Recorder_objects));
 		return true;
 	}
+
+	bool Recorder::startRecording(bool discrete) {
+		if (s_recording) return false;
+		ensure_audio_init();
+		s_spectrum = !discrete;   // read by the capture task from its start
+		if (!start_recording()) {
+			s_spectrum = true;
+			return false;
+		}
+		if (discrete) s_cpu_capped = Settings::capCpuFrequency(DISCRETE_CPU_MHZ);
+		set_var_record_button_text("Stop");
+		return true;
+	}
+
+	void Recorder::stopRecording() {
+		if (!s_recording) return;
+		stop_recording();
+		set_var_record_button_text("Record");
+		refresh_file_list();
+	}
+
+	bool Recorder::isRecording() { return s_recording; }
+
+	// Deep sleep / power off mid-recording: WAV header written first.
+	[[maybe_unused]] static const bool s_sleep_hook = Settings::addSleepHook(&Recorder::stopRecording);
 
 	ESP_UTILS_REGISTER_PLUGIN_WITH_CONSTRUCTOR(
 			systems::base::App, Recorder, APP_NAME, []() {

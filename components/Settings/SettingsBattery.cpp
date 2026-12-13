@@ -10,7 +10,7 @@
  *
  * Measuring (on battery only):
  *   - awake: gauge read every SAMPLE_US by the status timer.
- *   - sleeping: ClockApp tells when. Light sleep (or its BLE/Wi-Fi stand-in):
+ *   - sleeping: SettingsPower.cpp tells when. Light sleep (or its BLE/Wi-Fi stand-in):
  *     batterySleepBegin() / batterySleepEnd(), gauge read at both ends. Deep
  *     sleep / power off: batteryCommit() saves the gauge % and the wall-clock
  *     time; the next boot compares (after the RTC sync).
@@ -90,7 +90,7 @@ struct Mark {                 // one gauge reading
     int64_t us;               // esp_timer (runs through light sleep)
 };
 
-std::mutex s_mtx;             // LVGL task (tick) vs ClockApp's sleep task (begin / end / commit)
+std::mutex s_mtx;             // LVGL task (tick) vs the sleep monitor task (begin / end / commit)
 Stats      s_stats        = {STATS_MAGIC, {0, 0}, {0, 0}, -1, 0};
 bool       s_dirty        = false;
 Mark       s_base        = {};              // last awake reading
@@ -156,7 +156,7 @@ void stats_save()
 }
 
 // Deep sleep / power off since the last commit -> sleep sum. Waits for a set
-// wall clock (ClockApp syncs it from the RTC chip at boot). s_mtx held.
+// wall clock (init() syncs it from the RTC chip at boot). s_mtx held.
 // Returns true when the pending record was used up.
 bool consume_off_record(const Settings::BatteryInfo &bi)
 {

@@ -1,7 +1,7 @@
 /*
  * Settings app.
  *
- * Four jobs:
+ * Jobs:
  *   1. Persistent configuration (AppConfig), loaded from / saved to the SD
  *      card as JSON, with a copy in flash (NVS) used when the SD card is
  *      missing or its file is broken. Other apps read Settings::cfg directly.
@@ -16,6 +16,8 @@
  *      and stops the station. Apps ask for a connection with requestWifi().
  *   5. Battery rows and statistics (SettingsBattery.cpp): status, voltages,
  *      estimated current and battery life (awake / sleeping).
+ *   6. Power (SettingsPower.cpp): AXP2101 PMU, backlight, AOD, light / deep
+ *      sleep, wake-ups, user button click, power key, Smart Shutdown.
  *
  * JSON layout (/sdcard/.settings.json, same text in NVS "settings"/"json"):
  *   { "settings": {
@@ -196,6 +198,10 @@ public:
     // internal-RAM stack, without the LVGL lock. true: no stored copy left.
     using WallpaperEraser = bool (*)();
     static void setWallpaperEraser(WallpaperEraser eraser);
+    // File Explorer > "Set as wallpaper" (set_wallpaper_from_file()), same rules as the eraser. path: fopen path.
+    // nullptr: shown and stored, else the reason (static text).
+    using WallpaperSetter = const char *(*)(const char *path);
+    static void setWallpaperSetter(WallpaperSetter setter);
 
     // Radio stacks, one change at a time: Wi-Fi start (its worker task) and
     // Bluetooth start / stop (BLE app). Started together, both pass their
@@ -238,7 +244,7 @@ public:
         uint16_t minor_num;
         uint16_t patch_num;
     };
-    static constexpr FirmwareVersion FW_VERSION = {0, 7, 5};    // installed firmware: bump on every release
+    static constexpr FirmwareVersion FW_VERSION = {0, 7, 6};    // installed firmware: bump on every release
     static FirmwareVersion getVersion() { return FW_VERSION; }
     static const char *getVersionText();                        // "v0.7.0"
 
@@ -265,8 +271,7 @@ public:
     // other OTA slot, restart. See SettingsUpgrade.cpp.
     static void checkForUpdates();
     // Update check, download or install running (not the prompt between
-    // them): ClockApp does not sleep (deep sleep would cut the download or
-    // the flash write).
+    // them): no sleep (deep sleep would cut the download or the flash write).
     static bool isFirmwareBusy();
     // ---- Time, timezone, RTC (SettingsTime.cpp) ----
     // System time is UTC; local time = localtime_r() with TZ =
@@ -285,15 +290,13 @@ public:
     // (backup power lost). rtcWrite: tm_wday must be set (gmtime_r does).
     static bool rtcRead(struct tm &utc);
     static bool rtcWrite(const struct tm &utc);
-    // Boot (ClockApp::init): system time from the RTC; RTC invalid: build
-    // time, written back.
+    // Boot (init()): system time from the RTC; RTC invalid: build time,
+    // written back.
     static bool timeFromRtc();
-    // Set Clock panel: local wall time -> system time + RTC. False: RTC write failed.
-    static bool setLocalTime(const struct tm &local);
     // "Update Time and RTC" button: Yes / No prompt, then Wi-Fi + NTP
     // (cfg.time.ntp_server) on a worker thread; system time and RTC set.
     static void syncTimeNtp();
-    // NTP sync worker running, after Yes (ClockApp: no sleep).
+    // NTP sync worker running, after Yes (no sleep).
     static bool isTimeSyncBusy();
 
     // Station connected with an IP (= wifiStatus() == CONNECTED).
@@ -349,11 +352,11 @@ public:
     static const char *wifiStatusText();               // user-readable, for message boxes
     static int  wifiRssi();                            // dBm while connected, else 0
     static bool wifiIpText(char *out, size_t len);     // "192.168.1.20" while connected, else false + ""
-    static bool wifiInUse();                           // an app holds a request (ClockApp: no sleep)
+    static bool wifiInUse();                           // an app holds a request (no sleep)
     static int  wifiNetworkCount();
     // Boot and "Enable WiFi" switch: start, keep or stop the radio per cfg.wifi.
     static void applyWifi();
-    static volatile bool wifi_running;                 // radio started (ClockApp: no forced light sleep)
+    static volatile bool wifi_running;                 // radio started (no forced light sleep)
 
     // VBUS present (USB plugged). False if the PMU is not reachable.
     static bool isCharging();
@@ -371,9 +374,9 @@ public:
         int     vbat_mv;                               // 0 without pack
         int     vbus_mv;                               // 0 without USB
     };
-    static bool readBatteryInfo(BatteryInfo &out);     // Settings.cpp (owns the PMU). Any task.
-    // ClockApp: around light sleep (or its BLE/Wi-Fi stand-in), and before
-    // deep sleep / power off (statistics -> NVS, gauge % + time for the next boot).
+    static bool readBatteryInfo(BatteryInfo &out);     // SettingsPower.cpp (owns the PMU). Any task.
+    // Around light sleep (or its BLE/Wi-Fi stand-in), and before deep sleep /
+    // power off (statistics -> NVS, gauge % + time for the next boot).
     static void batterySleepBegin();
     static void batterySleepEnd();
     static void batteryCommit();
@@ -399,8 +402,90 @@ public:
 
     // Wake-lock. Any app may set this true to prevent the watch from
     // entering light/deep sleep while it is in use (e.g. flashlight).
-    // Polled by ClockApp's sleep monitor.
+    // Polled by the sleep monitor (SettingsPower.cpp).
     static volatile bool sleep_locked;
+
+    // ---- Power (SettingsPower.cpp) ----
+    // Idle (lv_disp_get_inactive_time): home app in front AOD_IDLE_MS -> panel off,
+    // light_sleep_delay_s -> light sleep, deep_sleep_delay_s -> deep sleep.
+    // After a wake-up the home app is shown WAKE_SHOW_US, then deep sleep without input.
+    // User button click: panel on / off (home app in front), else the home app.
+    // Power key held POWERKEY_LONG_PRESS_US: deep sleep.
+    static constexpr uint32_t   AOD_IDLE_MS            = 5 * 1000;
+    static constexpr uint32_t   LIGHT_SLEEP_IDLE_MS    = 15 * 1000;       // light_sleep_delay_s 0
+    static constexpr int64_t    WAKE_SHOW_US           = 6 * 1000 * 1000;
+    static constexpr int64_t    POWERKEY_LONG_PRESS_US = 1500 * 1000;
+    static constexpr gpio_num_t TOUCH_INT_GPIO         = GPIO_NUM_38;     // active low, not RTC: light sleep only
+
+    // Shown after a wake-up and on a click from another app (ClockApp).
+    static void setHomeApp(systems::base::App *app);
+    static bool isHomeInFront();
+    static bool showHomeApp();                         // LVGL task
+
+    // Instead of bsp_display_backlight_on/off(): takes the LVGL lock (QSPI handle shared with the
+    // flush). on: cfg.display.brightness, or the screen hold. Any task, also before the display exists.
+    static void setBacklight(bool on);
+    // Panel DISPOFF + SLPIN, before deep sleep (waking is a reboot). LVGL lock taken.
+    static void displayEnterSleep();
+    // Panel lit at percent (flashlight): no dim, no sleep, no power-key sleep.
+    // 0: released, cfg brightness, idle counter restarted.
+    static void holdScreen(int percent);
+    // Chip kept up (recording): no light / deep sleep, the panel dims and turns off as usual. Counted.
+    static void holdAwake();
+    static void releaseAwake();
+    // Run before every deep sleep / power off, LVGL lock held. false: list full (4).
+    using SleepHook = void (*)();
+    static bool addSleepHook(SleepHook hook);
+    // Fuel gauge %, cached by the status timer (no I2C). -1: no pack / PMU.
+    static int batteryPercent();
+    // DFS (esp_pm) max CPU frequency: max_mhz (80 / 160 / 240), 0 = back to the boot value
+    // (main/boot.cpp). Busy CPU and APB locks (I2S, radios) run at it. Any task.
+    static bool capCpuFrequency(int max_mhz);
+
+    // Takes over deep sleep, never returns (Podometer: ESP32-S3 deep sleep, ULP running).
+    // nullptr: PMU power-off, or ESP deep sleep with GPIO0 wake (user_button_wake_up).
+    using DeepSleepHandler = void (*)();
+    static void setDeepSleepHandler(DeepSleepHandler handler);
+
+    // AXP2101 rails cut for ULP sleep. Explicit allow-list, keep 0: a rail feeding the I2C
+    // pull-ups or the PMU interface cannot be turned back on (power key > 4 s only).
+    // DC1 (ESP32-S3, IMU, display) is never cut. The panel is put to sleep too.
+    enum RailMask : uint32_t {
+        RAIL_NONE    = 0,
+        RAIL_DC2     = 1u << 0,
+        RAIL_DC3     = 1u << 1,
+        RAIL_DC4     = 1u << 2,
+        RAIL_DC5     = 1u << 3,
+        RAIL_ALDO1   = 1u << 4,
+        RAIL_ALDO2   = 1u << 5,
+        RAIL_ALDO3   = 1u << 6,
+        RAIL_ALDO4   = 1u << 7,
+        RAIL_BLDO1   = 1u << 8,
+        RAIL_BLDO2   = 1u << 9,
+        RAIL_CPUSLDO = 1u << 10,
+        RAIL_DLDO1   = 1u << 11,
+        RAIL_DLDO2   = 1u << 12,
+    };
+    static void powerDownForUlpSleep(uint32_t drop_mask);
+    // app_main, after bsp_i2c_init(), before the display. No-op on a cold boot.
+    static void powerUpAfterUlpSleep();
+
+    // Smart Shutdown (cfg.display.smart_shutdown_h): PMU power-off after that long without
+    // use, counted across deep sleeps (deadline in RTC memory, timer wake), on battery only.
+    enum Sleeper : uint8_t {
+        SLEEPER_NONE   = 0,
+        SLEEPER_BUTTON = 1,   // deep sleep with GPIO0 wake
+        SLEEPER_ULP    = 2,   // Podometer's deep sleep (ULP + GPIO0 wake)
+    };
+    // After esp_sleep_disable_wakeup_source(ALL), before esp_deep_sleep_start().
+    // who: the path that sleeps again on that wake.
+    static void smartShutdownArm(Sleeper who);
+    static bool wokeFromSmartShutdownTimer(Sleeper who);
+    // Due and on battery: power-off, no return. Else returns (next arm: 1 h).
+    static void smartShutdownIfDue();
+    // app_main, after Podometer::handleUlpWakeAndSleep(). Timer wake from the GPIO0 deep
+    // sleep: power-off or sleep again, no return. Else clears the deadline, false.
+    static bool handleSmartShutdownWake();
 
     // Bluetooth status-bar icon (shown next to the SD-card icon while a BLE
     // central is connected). Called by BLEMouse from its connection callback.
@@ -443,6 +528,10 @@ private:
     static void batteryInit();                         // statistics <- NVS (init, after ensureLoaded())
     static void batteryTick();                         // status timer: gauge sample every 10 s, periodic save
     static void batteryBindLabels(lv_obj_t *root);     // run(): find the Battery rows
+    static bool pmuOpen();                             // init(): measures, power key, charger, IRQs
+    static bool statusBattery(int &pct, bool &charging, bool &battery);   // status timer, caches batteryPercent()
+    static void powerInit();                           // init(): poll timer, sleep monitor, click
+    static void powerDeinit();
     static void refreshBatteryLabels();                // status timer, while the menu is open
     static void onSaveTimer(lv_timer_t *t);
     static void onIndevPressed(lv_event_t *e);

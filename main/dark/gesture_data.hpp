@@ -55,7 +55,7 @@ constexpr Gesture::Data STYLESHEET_410_502_DARK_GESTURE_DATA = {
         .direction_angle       = 60,
         .horizontal_edge       = 30,   // was 10 - wider strip to start swipe
         .vertical_edge         = 20,
-        .duration_short_ms     = 500,
+        .duration_short_ms     = 150,
         .speed_slow_px_per_ms  = 0.1,
     },
     .indicator_bars = {

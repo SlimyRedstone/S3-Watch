@@ -148,11 +148,14 @@ bool AppLauncher::addIcon(uint8_t page_index, const AppLauncherIcon::Info &info)
     ESP_UTILS_LOGD("Add icon(%d) to table(%d)", info.id, page_index);
     ESP_UTILS_CHECK_FALSE_RETURN(checkInitialized(), false, "Not initialized");
     ESP_UTILS_CHECK_NULL_RETURN(info.name, false, "Invalid icon name");
+    if (page_index < firstIconPage()) {
+        page_index = firstIconPage();
+    }
     ESP_UTILS_CHECK_FALSE_RETURN(page_index < _mix_objs.size(), false, "Table index out of range");
 
     mix_icon.target_page_index = page_index;
     if (_mix_objs[page_index].page_icon_count >= _table_page_icon_count_max) {
-        for (size_t i = 0; i < _mix_objs.size(); i++) {
+        for (size_t i = firstIconPage(); i < _mix_objs.size(); i++) {
             if (!checkTableFull(i)) {
                 page_index = i;
                 break;
@@ -527,8 +530,8 @@ bool AppLauncher::updateByNewData(void)
     app_num_ver = _data.table.size.height / _data.icon.main.size.height;
     ESP_UTILS_CHECK_FALSE_RETURN(app_num_hor > 0 && app_num_ver > 0, false, "Invalid app number");
     new_table_icon_count_max = app_num_hor * app_num_ver;
-    new_table_num = max((int)_data.table.default_num, (int)(_id_mix_icon_map.size() + new_table_icon_count_max - 1) /
-                        new_table_icon_count_max);
+    new_table_num = max((int)_data.table.default_num, firstIconPage() +
+                        (int)(_id_mix_icon_map.size() + new_table_icon_count_max - 1) / new_table_icon_count_max);
     old_table_num = _mix_objs.size();
     old_table_icon_count_max = _table_page_icon_count_max;
 
@@ -544,7 +547,7 @@ bool AppLauncher::updateByNewData(void)
             // Check if the icons need to be moved to the new tables
             if (id_icon.second.current_page_index >= new_table_num) {
                 // Process the icons which table index is out of range
-                for (int i = 0; i < new_table_num; i++) {
+                for (int i = firstIconPage(); i < new_table_num; i++) {
                     if (!checkTableFull(i)) {
                         ESP_UTILS_LOGD("Change icon(%d) table: %d->%d", id_icon.first, id_icon.second.current_page_index, i);
                         ESP_UTILS_CHECK_FALSE_RETURN(changeIconTable(id_icon.first, i), false, "Change icon table failed");
@@ -575,7 +578,7 @@ bool AppLauncher::updateByNewData(void)
             // Check if the icons need to be moved to the new tables
             if (_mix_objs[it->second.current_page_index].page_icon_count > new_table_icon_count_max) {
                 // Move the redundant icons to other tables
-                for (int i = 0; i < new_table_num; i++) {
+                for (int i = firstIconPage(); i < new_table_num; i++) {
                     if (!checkTableFull(i)) {
                         ESP_UTILS_LOGD("Change icon(%d) table: %d->%d", it->first, it->second.current_page_index, i);
                         ESP_UTILS_CHECK_FALSE_RETURN(changeIconTable(it->first, i), false, "Change icon table failed");

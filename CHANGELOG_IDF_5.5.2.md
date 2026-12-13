@@ -912,6 +912,209 @@ Log: `Init static rx buffer size: 2212`, `malloc buffer fail`, `Expected to init
   other app, like every app. `isLauncherVisible()` removed (no other user).
 - Unchanged: the user button still re-foregrounds the Clock from anywhere (its dedicated key).
 
+### File Explorer: "Set as wallpaper" (`ui/screens.c`, `SettingsWallpaper.cpp`, `main/wallpaper.cpp`)
+
+- Button above the caption in the picture viewer, and on the "Too large to preview" screen (the wallpaper decoder
+  scales big pictures down). Not bubbled: tapping it does not close the viewer.
+- Click -> `set_wallpaper_from_file("/sdcard/...")` (new, `settings_ui_bridge.h`): `create_confirm_prompt()`
+  "Set <name> as the wallpaper?". Yes -> "Applying the picture..." box (no close button) -> `wp_set` task (6 KB
+  internal RAM, core 0) -> setter hook -> "Wallpaper set." or the reason.
+- `Settings::setWallpaperSetter()` (new hook, registered in `boot.cpp` with `wallpaper::set`). Delete and set share
+  one busy flag: a second request gets "Another wallpaper change is running.".
+- `wallpaper::set(path)`: SHA-256 of the file, decoded with the boot decoders (PNG not interlaced, baseline JPEG,
+  uncompressed BMP; scaled to cover, centred), shown, stored in the flash copy. Returns nullptr or the reason
+  (cannot read, cannot decode / no memory, no partition = shown until restart, flash write failed).
+- Flash header: new `sd_sha256` = SHA-256 of the card's `background.*` when the copy was stored (zeros: none).
+  Boot sync keeps the copy if the card's picture matches `sha256` or `sd_sha256`: the picked picture survives
+  reboots until a different `background.*` is put on the card, which then wins as before.
+  Copies stored by the previous firmware have 0xFF there (never matches): same behaviour as before. Header version
+  unchanged; the old firmware reads the first 44 bytes only (rollback safe).
+- `s_erased` -> `s_user`: after `erase()` or `set()`, the boot sync shows and stores nothing more this boot.
+- Host test (stubbed ESP-IDF, real decoders): 37 cases PASS, including set with/without card picture, reboot keeps
+  it, new card picture wins, undecodable / missing file refused, no partition, old header, set then erase.
+
+### Calculator app logic (`Calculator.cpp`, new `CalculatorEngine.cpp|hpp`; `ui/` untouched)
+
+- EEZ hooks: `action_numbers_action` (digits, ","), `action_operators_action` (+ - x /), `action_execute_action`
+  ("C" = last character, "=" = result), `action_clear_action` (long "C" = everything, "=" nothing), native variable
+  `result_text` (`get_var_result_text` / `set_var_result_text`), pushed to `result_label` with `Calculator_ui_tick()`
+  after each key. Key = `lv_buttonmatrix_get_selected_button()` (set by the matrix on LV_EVENT_PRESSED, before the
+  user callbacks). Keys act on press (EEZ events): a long "C" removes one character first, then clears.
+- `calculator::Engine` (no LVGL): raw line `-1234.5x-2`, shown `-1 234,5x-2` (integer digits grouped by three with
+  spaces, "," decimal mark, operators without spaces). Empty line shows "0".
+- Input rules: no leading zeros; one "," per number ("," first = "0,"); 15 digits per number; 64 characters per line;
+  a second operator replaces the first; "-" accepted first and after x or / (sign: `5x-3`); a dangling "," is
+  dropped before an operator.
+- "=": x and / before + and -, trailing operator ignored, double. Result: 15 significant digits, at most 10 decimals,
+  trailing zeros removed (0,1+0,2 = 0,3; 1/3 = 0,3333333333). Errors: "Division by 0", "Too large" (see below).
+  After a result: digit or "," starts a new line, operator continues from the result, "C" edits it. After an error:
+  any key starts over.
+- The line is kept while the app is closed (static engine, shown again by `run()`).
+- Host test of the engine: 61 cases PASS (grouping, decimals, operators, signs, precedence, rounding, errors).
+
+### Calculator: metric prefixes on results (`CalculatorEngine.cpp|hpp`)
+
+- Results >= 1 000 000 or below 0,001 (not 0): mantissa 1..999,99, two decimals max, trailing zeros removed, then
+  k M G T P E / m u n p f ("1,23M", "-2,47M", "333,33u", "1p"). "u" for micro (ASCII font).
+- Rounding moves to the next prefix (999 999 000 = "1G", 0,000999999999 = "1m"). >= 999,995E: "Too large"
+  (was >= 1e15). Below 0,005f: "0". Results in between unchanged (plain, grouped).
+- The shown result is the head of the line; the engine keeps the full double behind it (`_head_len`,
+  `_head_value`): 1234567+1 = 1,23M, then -1234567 = 1. "C" erases the head as a whole (one character after it
+  first: "1,23M+" -> "1,23M" -> "0"). Digit or "," after it: new line, as before.
+- Host test: 95 cases PASS (61 previous, 3 updated for the prefixes, 34 new).
+
+### File Explorer: picture carousel (`ui/screens.c`, hand-written)
+
+- Viewer = overlay (takes the touches) + up to three pages: previous / current / next picture of the folder, side by
+  side (x = -410 / 0 / +410 + drag). Order = the list (sorted by name), around the ends; a single picture: no swipe.
+- Horizontal drag moves the pages with the finger; release past 80 px -> 200 ms ease-out slide to the neighbour,
+  else back. Then the far page is deleted and the new neighbour created. Tap (< 12 px of movement) still closes;
+  vertical moves are ignored; presses during a slide are ignored.
+- Pages start as "<name> Loading..."; a 30 ms timer decodes one page per run (current, then next, then previous),
+  never while the finger is down or a slide runs (the decode blocks the LVGL task). Each page keeps its path (with
+  the extension lowercased) for its "Set as wallpaper" button. Non-picture files: single page, no swipe.
+- Memory: up to three 410x502 RGB565 canvases (3 x 412 KB, PSRAM through the LVGL allocator). Two-picture folders
+  decode the other picture twice (previous = next).
+
+### Clock: EEZ UI, press sequences, flashlight page, discrete recording, wake-up window (`ClockApp.cpp|hpp`, `Recorder.cpp|hpp`)
+
+- Build: `update_eez.py` had `APP_NAME = "FileExplorer"` (copied): now "ClockApp", run by CMake at configure like the
+  other apps (prefixes `ui/` symbols with `ClockApp_`). `ui/` is a private include dir (other apps have their own
+  `screens.h` / `vars.h`). `fonts/` is left out of the sources: `manrope_96_1bpp.c` and `poppins_20_1bpp.c` there are
+  TrueType files, the EEZ fonts are in `ui/fonts/`. Old JetBrains font declarations removed (files deleted).
+- UI from EEZ (`ClockApp_ui_init()` in `run()`): native vars `time_value` "16:53", `date_value` "Mon, 01 Jan 2026",
+  `battery_value` "69%" ("--%" unknown), pushed with `ClockApp_tick_screen_main()` by `refreshTime()` (1 s tick, as
+  before). Pixel shift = translate of every main-page child (EEZ layout untouched), "Set Clock" panel excluded.
+  "Set Clock" swipe-down panel kept, on the EEZ main page.
+- BOOT button = press sequences: presses less than 350 ms apart (release -> next press), read 350 ms after the last
+  release, so a 4-press never runs the 2-press action. 2 / 4 presses count only if first to last press < 1 s.
+  - 1 press: as before (AOD toggle in the Clock, back to the Clock from another app), same 350 ms delay.
+  - 2-press or 600 ms hold (first press): flashlight. Was a white overlay on `lv_layer_top()` over any app; now the EEZ
+    "flashlight" page: from another app the Clock comes to the front first (`resume()` shows the page). 100 %
+    brightness, no dim / sleep as before. Next press: main page, user brightness; the rest of that sequence is
+    ignored. Back gesture: main page. Leaving the Clock (pause / close): off. 2-press now acts after the 350 ms
+    wait (was on the second press).
+  - 4-press, Clock in front only: discrete recording on / off, `recording_led` #FF0000 / #000000 (also follows a
+    recording stopped elsewhere). Screen unchanged (dimmed stays dimmed).
+  - 3 or 5+ presses: nothing.
+- Wake-up window (6 s): after a light-sleep wake (touch / button, also the BLE / Wi-Fi stand-in) and after a boot from
+  deep sleep (EXT0/EXT1/GPIO wake) or power-on (power key after a PMU power-off): the Clock is brought to the front
+  (it was the previous app before), no 5 s AOD dim, and with no touch / button press in 6 s -> `enterDeepSleep()`.
+  Any input ends the window: the usual dim / light / deep sleep delays. A wake-lock (app lock, flashlight, Wi-Fi in
+  use, firmware / time sync, "no sleep on charge", recording) ends it without sleep. ULP / timer wakes: no window.
+  The sleep monitor waits while it runs. Note: power-on also covers USB / battery insertion power-ons.
+- Recording and sleep: AOD dim and the light-sleep screen (dim / off) as usual, but the chip stays up (stand-in
+  wait, like BLE / Wi-Fi) and no deep sleep until the recording stops (then at most one light -> deep gap). Power
+  key deep sleep stops the recording first (WAV header written).
+- Recorder: `Recorder::startRecording()` / `stopRecording()` / `isRecording()` (same files, audio init on first use).
+  `run()` shows "Stop" if a recording is running; `close()` zeroes `Recorder_objects` (no dangling pointers after
+  the screens go). Closing the Recorder app still stops any recording (as before), the Clock LED follows.
+- Removed, unused: `prepareDeepSleepPower()` (only a commented-out call), `DEEP_SLEEP_IDLE_MS` (the delays come from
+  Settings), `<sys/time.h>`, the `icon/` include dir (no header there).
+- Not built. ESP toolchain compile OK: `ClockApp.cpp`, `Recorder.cpp`, renamed `ui/screens.c` / `ui.c` (scratch copy).
+
+### Clock reduced to the watch face; power moved to Settings; press sequences in UserButton
+
+- ClockApp keeps: time / date / battery (EEZ vars), flashlight page, 4-press recording (`Recorder::` API), pixel
+  shift. 1 s tick only. "Set Clock" swipe-down panel removed (time comes from NTP / the RTC), so is
+  `Settings::setLocalTime()` (its only caller). Own AXP2101 instance removed: battery % = `Settings::batteryPercent()`,
+  cached by the status-bar timer (no I2C from the Clock). CMake: `REQUIRES UserButton`, `PRIV_REQUIRES Settings Recorder`.
+- `components/Settings/SettingsPower.cpp` (new) has the PMU (moved from `Settings.cpp`, one instance) and everything
+  that was in ClockApp besides the face: backlight / panel sleep, AOD (home app in front, 5 s), sleep monitor task,
+  light sleep + BLE / Wi-Fi / hold stand-in, deep sleep, wake-up window (6 s), power key long press, ULP-sleep rails,
+  deep sleep handler, Smart Shutdown, BOOT click (1 press). Same rules and delays as before. New generic hooks:
+  - `setHomeApp()` / `isHomeInFront()` / `showHomeApp()`: the Clock registers itself in `init()`.
+  - `holdScreen(percent)`: panel lit, no dim / sleep / power-key sleep (the Clock flashlight; 0 = off).
+  - `holdAwake()` / `releaseAwake()`: chip up, panel dims as usual (Recorder, while recording).
+  - `addSleepHook()`: run before deep sleep / power off (Recorder: stop, WAV header written).
+  - `timeFromRtc()` now in `Settings::init()` (was each Clock `run()`).
+  Callers: `main/boot.cpp`, Podometer (`Settings::smartShutdownArm()` etc.; CMake no longer requires ClockApp).
+  Settings CMake requires UserButton.
+- UserButton: press sequences and hold detected in its task (timed waits, no polling): `listen(cb, arg)` (4 max)
+  gets PRESS / RELEASE / SEQUENCE(presses, quick) / HOLD; `cancelSequence()`. Gap 350 ms, window 1 s, hold 600 ms
+  (first press only, its sequence is then not reported). No SEQUENCE / HOLD while claimed; `resume()` after light
+  sleep: the held wake press can still give a HOLD. `claim()` / polling API unchanged (BLE apps untouched).
+- Behaviour differences:
+  - The button click, wake-up window and power key work even when the Clock app was closed (the click and the
+    wake-up open it). Before, they stopped with the Clock's poll timer.
+  - Sequence timings exact (were up to +50 ms, 50 ms poll).
+  - Clock: 1 s tick also while dimmed (was 1 / min); battery % refreshed every 1,5 s (was 1 s).
+- Not built. ESP toolchain compile OK, `-Wall -Wextra`, no new warning: `SettingsPower.cpp`, `Settings.cpp`,
+  `SettingsTime.cpp`, `SettingsBattery.cpp`, `UserButton.cpp`, `ClockApp.cpp`, `Recorder.cpp`, `Podometer.cpp`,
+  `main/boot.cpp`, `BLEMouse.cpp`, `BLEMultiMedia.cpp`. `nm`: no undefined power / button symbol left.
+
+### Clock: 2-press stops its discrete recording (`ClockApp.cpp|hpp`)
+
+- Recording started by the Clock's 4-press (`_rec_by_clock`): 2-press, Clock in front -> recording off, LED black, no
+  flashlight. 4-press no longer stops it (does nothing while it runs).
+- 2-press otherwise (no recording, one from the Recorder app, Clock not in front): flashlight, as before. Hold:
+  flashlight, as before. 4-press on a recording started in the Recorder app: off, as before.
+- The flag clears whenever no recording runs (stopped in the Recorder app, deep sleep).
+- Not built. ESP toolchain compile OK: `ClockApp.cpp`.
+
+### Clock: discrete recording at 80 MHz (`SettingsPower.cpp`, `Recorder.cpp|hpp`, `ClockApp.cpp|hpp`)
+
+- `Settings::capCpuFrequency(max_mhz)`: DFS max (`esp_pm_configure()`, min unchanged, 40 MHz); 0 = back to the boot
+  value (240, `main/boot.cpp`). Settings CMake: `PRIV_REQUIRES esp_pm`.
+- `Recorder::startRecording(cpu_max_mhz = 0)`: cap set after a successful start, removed by every stop path
+  (`stop_recording()`: Clock 2-press, Recorder app, its close, deep sleep hook). The Record button: no cap.
+- Clock 4-press: `startRecording(80)`. Before, the I2S APB lock kept the CPU at 240 MHz for the whole recording
+  (with max 240, APB_FREQ_MAX runs the CPU at 240); now at 80 MHz, busy or not. UI (if woken meanwhile) and anything
+  else running is slower until the recording stops.
+- Not built. ESP toolchain compile OK: `SettingsPower.cpp`, `Recorder.cpp`, `ClockApp.cpp`.
+
+### Recorder: no FFT for the discrete recording (`Recorder.cpp|hpp`, `ClockApp.cpp|hpp`)
+
+- `Recorder::startRecording(bool discrete = false)` replaces `startRecording(int cpu_max_mhz)`. discrete (Clock
+  4-press): FFT, window and float copy skipped per block (only downmix + WAV write), CPU capped at
+  `Recorder::DISCRETE_CPU_MHZ` (80). The Record button: spectrum computed as before (its drawing,
+  `draw_spectrum_cb()`, is still not hooked up).
+
+### File Explorer: viewer touch handling (`ui/screens.c|h`, hand-written)
+
+- Why it went back to the file tree: a tap closed the viewer, and the app's back gesture (horizontal swipe starting in
+  the 30 px left / right edge strip, `main/dark/gesture_data.hpp`) closed it too: carousel swipes often start there.
+- Close = swipe up: the viewer follows the finger; released 100 px up, or a quick flick (< 250 ms, 24 px), it slides
+  away, else it comes back. Taps do nothing. `FileExplorer_ui_back()` ignores the back gesture while the viewer
+  shows (folder up as before otherwise). Info pages: "Swipe up to close".
+- Carousel: drag starts after 8 px (was 12), page change at 60 px (was 80) or 24 px for a flick, slide 160 ms (was
+  200).
+- Decoding blocks the LVGL task: the current picture as before, the next / previous ones only after 400 ms without
+  touch, so a quick next swipe is not held up by them (they show "Loading..." if reached first).
+- Brookesia's own bottom-edge swipe up (home / recents) still applies from the bottom 20 px strip.
+- Not built. ESP toolchain compile OK: `ui/screens.c`, `FileExplorer.cpp`; `update_eez.py` leaves the file unchanged.
+
+### Recorder: SD writes moved out of the capture task (fix, `Recorder.cpp`)
+
+- Symptom: high-pitch glitches in discrete recordings. Cause: `fwrite()` ran in `rec_task` between I2S reads; an SD
+  stall (FAT/cluster update, card busy) longer than the I2S DMA queue (5 x 240 frames, ~27 ms) made the driver drop
+  the oldest buffers: a sample jump = a click. Worse at 80 MHz.
+- `rec_task` (prio 2, core 0, stack 16 -> 8 KB): I2S read, downmix, push to a ring buffer, FFT if not discrete. No
+  file I/O.
+- Ring: 64 K samples (128 KB, ~1.5 s) in PSRAM, allocated by `start_recording()`, freed by `stop_recording()`.
+  Lock-free single producer / single consumer (atomic head / tail). Full ring: the block is dropped and counted.
+- New `writer_task` ("rec_wr", prio 1, core 0, 4 KB): writes 8 KB blocks (4 K samples) from an internal DMA buffer
+  (`s_chunk`, so the SD driver needs no per-sector bounce), drains the rest once `rec_task` has exited.
+- `stop_recording()`: waits for both tasks, then WAV header, close; logs `SD card too slow, N ms of audio dropped` if
+  the ring overflowed.
+- RAM during a recording: +128 KB PSRAM, +8 KB internal (chunk), stacks 16 -> 12 KB. Nothing when idle.
+- Not built. ESP toolchain compile OK: `Recorder.cpp`, `ClockApp.cpp`.
+- Tested afterwards: the glitch only happens with USB connected to the PC (electrical noise picked up by the mic),
+  not without it. The buffered writer is kept: it still covers real SD stalls.
+
+### Launcher: icon order, empty first page (`main/main.cpp`, `main/dark/app_launcher_data.hpp`, Brookesia `app_launcher`)
+
+- Order: `APP_ORDER[]` in `main.cpp` (registered names) passed to `installAppFromRegistry(list, &order)` (existing
+  Brookesia parameter). Apps not listed follow in registry order (static-init / link order, as before for all).
+  Settings > Apps keeps registry order.
+- Empty first page: new `AppLauncherData::flags.enable_empty_first_page` (S3-Watch), set in
+  `main/dark/app_launcher_data.hpp`. Page 0 gets no icon: `addIcon()` maps page 0 to 1, overflow and re-layout
+  (`updateByNewData()`) skip page 0, page count = 1 + icons / page. Boot shows page 0 (wallpaper only), swipe for
+  the apps. Other stylesheets: flag 0, behaviour unchanged.
+- 4 icons per page (2 x 2, 200 px icons): 12 apps = pages 1-3, 4 pages total (= `default_num`).
+- Not built. ESP toolchain compile OK: `esp_brookesia_app_launcher.cpp`, `esp_brookesia_phone.cpp`,
+  `esp_brookesia_phone_display.cpp`, `main.cpp`, `boot.cpp`.
+
 ## 5. What to do now
 
 1. `idf.py build` (full build, link untested by me).

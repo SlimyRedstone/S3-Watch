@@ -99,3 +99,6 @@ tests/
 # dev/release.py: local output folder + base URL
 dev/.release.local.json
 dev/release.py
+Manrope/
+JetBrains_Mono/
+Poppins/

@@ -32,6 +32,7 @@ struct AppLauncherData {
     AppLauncherIcon::Data icon;
     struct {
         uint8_t enable_table_scroll_anim: 1;
+        uint8_t enable_empty_first_page: 1;     /*!< (S3-Watch) If set, page 0 holds no icon (wallpaper only) */
     } flags;
 };
 
@@ -85,6 +86,10 @@ private:
     bool toggleCurrentPageIconClickable(bool clickable);
     bool updateActiveSpot(void);
     bool updateByNewData(void);
+    uint8_t firstIconPage(void) const
+    {
+        return _data.flags.enable_empty_first_page ? 1 : 0;
+    }
 
     static void onDataUpdateEventCallback(lv_event_t *event);
     static void onPageTouchEventCallback(lv_event_t *event);

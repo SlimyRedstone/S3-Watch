@@ -8,11 +8,10 @@
  * both empty: "UTC0". applyTimezone() sets it once the settings are loaded.
  * POSIX sign: the offset is west of UTC, "UTC-1" = UTC+1.
  *
- * PCF85063A RTC (I2C 0x51, coin-cell backed) holds UTC. ClockApp::init()
- * sets the system time from it (timeFromRtc()); the Set Clock panel and the
- * NTP sync write it. Before this file it held local time with no TZ: a watch
- * set by hand before is off by its UTC offset until the next NTP sync or Set
- * Clock.
+ * PCF85063A RTC (I2C 0x51, coin-cell backed) holds UTC. Settings::init()
+ * sets the system time from it (timeFromRtc()); the NTP sync writes it.
+ * Before this file it held local time with no TZ: a watch set by hand before
+ * is off by its UTC offset until the next NTP sync.
  *
  * "Update Time and RTC" (BUTTON_UPDATE_TIME_RTC) -> Settings::syncTimeNtp():
  *   1. create_confirm_prompt() (Yes / No). Yes starts a worker pthread (stack
@@ -367,20 +366,6 @@ bool Settings::timeFromRtc()
     for (char *c = when; *c != '\0'; c++) if (*c == '\n') *c = ' ';
     ESP_UTILS_LOGI("System time from the RTC: %s", when);
     return true;
-}
-
-bool Settings::setLocalTime(const struct tm &local)
-{
-    struct tm l = local;
-    l.tm_isdst = -1;                                    // DST from the TZ rules
-    const time_t t = mktime(&l);                        // local -> UTC; also fixes tm_wday
-    if (t < 0) return false;
-    struct timeval tv = {};
-    tv.tv_sec = t;
-    settimeofday(&tv, nullptr);
-    struct tm g;
-    gmtime_r(&t, &g);
-    return rtcWrite(g);
 }
 
 // ---------------------------------------------------------------------------

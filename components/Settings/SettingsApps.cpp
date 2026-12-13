@@ -11,7 +11,7 @@
  * App tags (SETTINGS_APP_TAGS() in the app's .cpp, static init):
  *   APP_TAG_HIDDEN         not in get_applications() (the page)
  *   APP_TAG_ALWAYS_LOADED  set_application(name, false) refused, JSON entry ignored
- *   APP_TAG_SYSTEM         both: Clock (sleep, wake-up, auto-start), Settings (this list)
+ *   APP_TAG_SYSTEM         both: Clock (home app, auto-start), Settings (this list)
  *
  * The page (ui/screens.c) is a create_list() of get_applications(), one
  * checkbox per app: checked = loaded on boot. A row click toggles the box and

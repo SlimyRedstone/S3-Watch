@@ -64,6 +64,10 @@ void settings_reboot(lv_event_t *e);
 // Display > "Delete Wallpaper" button (LV_EVENT_CLICKED handler): confirmation, then the flash copy is erased.
 void delete_wallpaper_button(lv_event_t *e);
 
+// File Explorer > picture > "Set as wallpaper": confirmation, then path (fopen path, e.g. "/sdcard/a.jpg") is
+// decoded, shown and stored in the flash copy. LVGL task. Result in a Settings message box.
+void set_wallpaper_from_file(const char *path);
+
 // Modal "Yes" / "No" box, replaces the current Settings box (SettingsDialog.cpp). Any task. Exactly one function
 // is called, once, on the LVGL task: function_no also when the box is closed or replaced unanswered, or (calling
 // task) when it could not be shown. NULL: nothing called.

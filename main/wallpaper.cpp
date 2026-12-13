@@ -532,15 +532,18 @@ static constexpr uint16_t VERSION        = 1;            // bump when the pixel 
 struct Header {
     uint32_t magic;
     uint16_t version, w, h, cf;
-    uint8_t  sha256[32];   // source file
+    uint8_t  sha256[32];      // source file
+    // SD card background.* when the copy was stored (zeros: none). Kept at boot while the card still has that
+    // file, so a picture set from the File Explorer survives. Copies stored before this field: 0xFF, never matches.
+    uint8_t  sd_sha256[32];
 };
 
 static const esp_partition_t *s_part = nullptr;
 static uint16_t *s_px = nullptr;   // pixels on screen
 static lv_obj_t *s_target = nullptr;
-// Flash copy and screen: sync_task vs erase(). Taken before the LVGL lock, never inside it.
+// Flash copy and screen: sync_task vs erase() / set(). Taken before the LVGL lock, never inside it.
 static std::mutex s_mux;
-static bool s_erased = false;      // under s_mux: erase() ran, sync_task shows and stores nothing more
+static bool s_user = false;        // under s_mux: erase() or set() ran, sync_task shows and stores nothing more
 
 static bool header_ok(const Header &h)
 {
@@ -574,13 +577,14 @@ static bool flash_load(Header &hdr, uint16_t *&px)
 }
 
 // Header sector erased first, header written last: a cut write leaves no valid copy.
-static void flash_store(const uint16_t *px, const uint8_t sha[32])
+static esp_err_t flash_store(const uint16_t *px, const uint8_t sha[32], const uint8_t sd_sha[32])
 {
     if (s_part == nullptr) {
-        return;
+        return ESP_ERR_NOT_FOUND;
     }
-    Header hdr = {MAGIC, VERSION, W, H, LV_COLOR_FORMAT_RGB565, {}};
+    Header hdr = {MAGIC, VERSION, W, H, LV_COLOR_FORMAT_RGB565, {}, {}};
     memcpy(hdr.sha256, sha, sizeof(hdr.sha256));
+    memcpy(hdr.sd_sha256, sd_sha, sizeof(hdr.sd_sha256));
     const size_t hs = header_sector();
     esp_err_t err = esp_partition_erase_range(s_part, hs, s_part->size - hs);
     if (err == ESP_OK) {
@@ -595,6 +599,7 @@ static void flash_store(const uint16_t *px, const uint8_t sha[32])
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Flash copy failed (%s)", esp_err_to_name(err));
     }
+    return err;
 }
 
 static esp_err_t flash_clear()
@@ -687,6 +692,25 @@ static void show(lv_obj_t *target, uint16_t *px)
     s_px = px;
 }
 
+static void sd_path(const char *name, char (&path)[48])
+{
+    snprintf(path, sizeof(path), BSP_SD_MOUNT_POINT "/%s", name);
+}
+
+// SHA-256 of the card's background.* file the sync looks at first. false (sha zeroed): none.
+static bool sd_background(uint8_t sha[32])
+{
+    for (const char *name : NAMES) {
+        char path[48];
+        sd_path(name, path);
+        if (hash_file(path, sha) > 0) {
+            return true;
+        }
+    }
+    memset(sha, 0, 32);
+    return false;
+}
+
 static void sync_task(void *arg)
 {
     auto *target = static_cast<lv_obj_t *>(arg);
@@ -695,7 +719,7 @@ static void sync_task(void *arg)
     bool have;
     {
         std::lock_guard<std::mutex> lock(s_mux);
-        have = !s_erased && flash_load(stored, px);
+        have = !s_user && flash_load(stored, px);
         if (px != nullptr) {
             show(target, px);
             ESP_LOGI("TIMING", "t_wallpaper=%lld us (flash)", esp_timer_get_time());
@@ -706,23 +730,25 @@ static void sync_task(void *arg)
     if (esp_brookesia::apps::Settings::waitSdCard(SD_WAIT_MS)) {
         for (const char *name : NAMES) {
             char path[48];
-            snprintf(path, sizeof(path), BSP_SD_MOUNT_POINT "/%s", name);
+            sd_path(name, path);
             uint8_t sha[32];
             if (hash_file(path, sha) <= 0) {
                 continue;
             }
-            if (have && memcmp(sha, stored.sha256, sizeof(sha)) == 0) {
-                break;   // unchanged
+            // Unchanged, or still the card's picture from when another one was set from the File Explorer.
+            if (have && (memcmp(sha, stored.sha256, sizeof(sha)) == 0 ||
+                         memcmp(sha, stored.sd_sha256, sizeof(sha)) == 0)) {
+                break;
             }
             if ((px = decode_file(path)) != nullptr) {
                 std::lock_guard<std::mutex> lock(s_mux);
-                if (s_erased) {
+                if (s_user) {
                     heap_caps_free(px);
                     break;
                 }
                 show(target, px);
                 ESP_LOGI("TIMING", "t_wallpaper=%lld us (%s decoded)", esp_timer_get_time(), name);
-                flash_store(px, sha);
+                flash_store(px, sha, sha);
                 break;
             }
         }
@@ -747,10 +773,39 @@ void load(lv_obj_t *target, lv_obj_t *status_bar)
     }
 }
 
+const char *set(const char *path)
+{
+    uint8_t sha[32];
+    if (hash_file(path, sha) <= 0) {
+        return "Cannot read the file.";
+    }
+    uint8_t sd_sha[32];
+    sd_background(sd_sha);
+    uint16_t *px = decode_file(path);
+    if (px == nullptr) {
+        return "Cannot use this picture: PNG (not interlaced), baseline JPEG or uncompressed BMP only, "
+               "or not enough memory.";
+    }
+    std::lock_guard<std::mutex> lock(s_mux);
+    s_user = true;
+    if (s_target != nullptr) {
+        show(s_target, px);   // owns px from here; still valid below, only show() frees it, under s_mux
+    }
+    const esp_err_t err = flash_store(px, sha, sd_sha);
+    if (s_target == nullptr) {
+        heap_caps_free(px);
+    }
+    ESP_LOGI(TAG, "%s set as wallpaper (%s)", path, esp_err_to_name(err));
+    if (err == ESP_ERR_NOT_FOUND) {
+        return "Shown until the next restart: no 'wallpaper' partition (partition table not flashed over USB).";
+    }
+    return err == ESP_OK ? nullptr : "Shown, but it could not be saved to the flash.";
+}
+
 bool erase()
 {
     std::lock_guard<std::mutex> lock(s_mux);
-    s_erased = true;
+    s_user = true;
     const esp_err_t err = flash_clear();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Flash copy not erased (%s)", esp_err_to_name(err));

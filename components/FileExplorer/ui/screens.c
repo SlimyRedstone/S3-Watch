@@ -13,6 +13,8 @@
 #include <string.h>
 #include <strings.h>
 
+#include "settings_ui_bridge.h"   // set_wallpaper_from_file()
+
 objects_t FileExplorer_objects;
 
 //
@@ -33,17 +35,38 @@ lv_obj_t *FileExplorer_tick_value_change_obj;
 #define FE_KIND_EMPTY       '9'             // placeholder row: lv_table cannot have 0 rows
 #define FE_NAME_OFS         5               // cell text = symbol (3 bytes) + 2 spaces + name
 #define FE_RETRY_MS         1000
-#define FE_LOAD_DELAY_MS    30              // "Loading..." drawn before the decode blocks the LVGL task
+#define FE_LOAD_DELAY_MS    30              // between decodes: "Loading...", input and redraws get through
+#define FE_SWIPE_START      8               // px moved: a drag, no longer a tap
+#define FE_SWIPE_MIN        60              // px dragged to go to the next / previous picture
+#define FE_CLOSE_MIN        100             // px dragged up to close the viewer
+#define FE_FLICK_MS         250             // press to release within this: FE_FLICK_MIN px are enough
+#define FE_FLICK_MIN        24
+#define FE_SLIDE_MS         160
+#define FE_PRELOAD_IDLE_MS  400             // untouched this long: next / previous picture decoded
+
+enum { FE_PREV, FE_CUR, FE_NEXT, FE_PAGES };
+enum { FE_TOUCH_PENDING, FE_TOUCH_SLIDE, FE_TOUCH_CLOSE, FE_TOUCH_IGNORED };
+
+typedef struct {
+    char     path[LV_FILE_EXPLORER_PATH_MAX_LEN];   // "S:/dir/a.jpg", extension lowercased
+    uint32_t row;                                   // in the file table
+    bool     pending;                               // not decoded yet
+} FileExplorer_page_t;
 
 static lv_obj_t   *FileExplorer_explorer;
 static lv_obj_t   *FileExplorer_status;       // "No SD card"
 static lv_obj_t   *FileExplorer_viewer;       // picture / file info overlay, NULL when closed
+static lv_obj_t   *FileExplorer_pages[FE_PAGES];   // children of the viewer, NULL: none
 static lv_timer_t *FileExplorer_retry_timer;  // card not mounted yet
 static lv_timer_t *FileExplorer_load_timer;
 static char        FileExplorer_path[LV_FILE_EXPLORER_PATH_MAX_LEN];       // current folder
-static char        FileExplorer_pic_path[LV_FILE_EXPLORER_PATH_MAX_LEN];   // extension lowercased
-static char        FileExplorer_pic_name[64];
-static lv_image_header_t FileExplorer_pic_header;
+static int32_t     FileExplorer_offset;       // x of the current page
+static lv_point_t  FileExplorer_press;
+static uint32_t    FileExplorer_press_tick;
+static uint8_t     FileExplorer_touch;
+static bool        FileExplorer_held;
+static bool        FileExplorer_sliding;      // page slide or viewer lift running
+static bool        FileExplorer_closing;      // viewer lifted away, deleted when it ends
 
 typedef struct {
     char *text;
@@ -146,8 +169,37 @@ static bool FileExplorer_up(void) {
 }
 
 //
-// Viewer: full-screen overlay, closed by a tap or the back gesture
+// Viewer: full-screen overlay, closed by a swipe up (it follows the finger). The pictures of the folder slide like
+// a carousel, around the ends: pages previous / current / next, decoded one at a time by FileExplorer_load_next().
+// The app's back gesture (left / right edge) does not close it: a carousel swipe often starts there.
 //
+
+static lv_obj_t *FileExplorer_table(void) {
+    return lv_file_explorer_get_file_table(FileExplorer_explorer);
+}
+
+// NULL: placeholder row
+static const char *FileExplorer_row_name(uint32_t row) {
+    const char *text = lv_table_get_cell_value(FileExplorer_table(), row, 0);
+    return strlen(text) > FE_NAME_OFS ? text + FE_NAME_OFS : NULL;
+}
+
+static bool FileExplorer_row_is_picture(uint32_t row) {
+    const char kind = lv_table_get_cell_value(FileExplorer_table(), row, 1)[0];
+    const char *name = FileExplorer_row_name(row);
+    return kind != FE_KIND_DIR && kind != FE_KIND_EMPTY && name != NULL && FileExplorer_is_picture(name) &&
+           strlen(FileExplorer_path) + 1 + strlen(name) < LV_FILE_EXPLORER_PATH_MAX_LEN;
+}
+
+// Next (dir > 0) or previous picture of the folder, around the ends. `row`: no other picture.
+static uint32_t FileExplorer_neighbor(uint32_t row, int dir) {
+    const uint32_t n = lv_table_get_row_count(FileExplorer_table());
+    for (uint32_t i = 1; i < n; i++) {
+        const uint32_t r = (row + (dir > 0 ? i : n - i)) % n;
+        if (FileExplorer_row_is_picture(r)) return r;
+    }
+    return row;
+}
 
 static void FileExplorer_viewer_deleted(lv_event_t *e) {
     LV_UNUSED(e);
@@ -155,35 +207,35 @@ static void FileExplorer_viewer_deleted(lv_event_t *e) {
         lv_timer_delete(FileExplorer_load_timer);
         FileExplorer_load_timer = NULL;
     }
+    for (int i = 0; i < FE_PAGES; i++) FileExplorer_pages[i] = NULL;
+    FileExplorer_held = false;
+    FileExplorer_sliding = false;           // its animation is deleted with it
+    FileExplorer_closing = false;
     FileExplorer_viewer = NULL;
 }
 
-static void FileExplorer_viewer_clicked(lv_event_t *e) {
-    lv_obj_delete(lv_event_get_current_target(e));
+static void FileExplorer_page_deleted(lv_event_t *e) {
+    lv_free(lv_event_get_user_data(e));
 }
 
 static void FileExplorer_canvas_deleted(lv_event_t *e) {
     lv_draw_buf_destroy((lv_draw_buf_t *)lv_event_get_user_data(e));
 }
 
-static lv_obj_t *FileExplorer_viewer_open(void) {
-    if (FileExplorer_viewer != NULL) lv_obj_delete(FileExplorer_viewer);
-    lv_obj_t *v = lv_obj_create(FileExplorer_objects.main);
-    lv_obj_remove_style_all(v);
-    lv_obj_set_size(v, LV_PCT(100), LV_PCT(100));
-    lv_obj_set_style_bg_color(v, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(v, LV_OPA_COVER, 0);
-    lv_obj_set_style_text_color(v, lv_color_white(), 0);
-    lv_obj_remove_flag(v, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(v, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(v, FileExplorer_viewer_clicked, LV_EVENT_CLICKED, NULL);
-    lv_obj_add_event_cb(v, FileExplorer_viewer_deleted, LV_EVENT_DELETE, NULL);
-    FileExplorer_viewer = v;
-    return v;
+static void FileExplorer_place(int32_t x) {
+    FileExplorer_offset = x;
+    for (int i = 0; i < FE_PAGES; i++) {
+        if (FileExplorer_pages[i] != NULL) lv_obj_set_x(FileExplorer_pages[i], (i - FE_CUR) * FE_SCREEN_W + x);
+    }
 }
 
-static lv_obj_t *FileExplorer_viewer_text(lv_obj_t *v, const char *text) {
-    lv_obj_t *label = lv_label_create(v);
+static void FileExplorer_load_soon(void) {
+    lv_timer_reset(FileExplorer_load_timer);
+    lv_timer_resume(FileExplorer_load_timer);
+}
+
+static lv_obj_t *FileExplorer_viewer_text(lv_obj_t *parent, const char *text) {
+    lv_obj_t *label = lv_label_create(parent);
     lv_obj_set_width(label, FE_SCREEN_W - 60);
     lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
@@ -193,35 +245,68 @@ static lv_obj_t *FileExplorer_viewer_text(lv_obj_t *v, const char *text) {
     return label;
 }
 
-static void FileExplorer_info(const char *name, const char *details) {
-    lv_obj_t *v = FileExplorer_viewer_open();
-    lv_obj_t *label = FileExplorer_viewer_text(v, "");
+// "S:/dir/a.jpg" -> fopen path ("/sdcard/dir/a.jpg") for the wallpaper decoder (main/wallpaper.cpp).
+static void FileExplorer_wallpaper_clicked(lv_event_t *e) {
+    const FileExplorer_page_t *p = lv_event_get_user_data(e);
+    char path[LV_FILE_EXPLORER_PATH_MAX_LEN + 16];
+    lv_snprintf(path, sizeof(path), "%s%s", LV_FS_STDIO_PATH, p->path + strlen(FE_ROOT));
+    set_wallpaper_from_file(path);
+}
+
+// Above `below`. Not bubbled: its touches do not move the viewer.
+static void FileExplorer_wallpaper_button(lv_obj_t *page, lv_obj_t *below, FileExplorer_page_t *p) {
+    lv_obj_t *btn = lv_button_create(page);
+    lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_hor(btn, 18, 0);
+    lv_obj_set_style_pad_ver(btn, 10, 0);
+    lv_obj_add_event_cb(btn, FileExplorer_wallpaper_clicked, LV_EVENT_CLICKED, p);
+    lv_obj_t *label = lv_label_create(btn);
+    lv_label_set_text(label, LV_SYMBOL_IMAGE "  Set as wallpaper");
+    lv_obj_set_style_text_font(label, &lv_font_montserrat_18, 0);
+    lv_obj_align_to(btn, below, LV_ALIGN_OUT_TOP_MID, 0, -12);
+}
+
+// wallpaper: picture offered as the wallpaper, NULL: none
+static void FileExplorer_info(lv_obj_t *page, const char *name, const char *details, FileExplorer_page_t *wallpaper) {
+    lv_obj_t *label = FileExplorer_viewer_text(page, "");
     lv_label_set_text_fmt(label, "%s\n\n%s", name, details);
 
-    lv_obj_t *hint = lv_label_create(v);
-    lv_label_set_text(hint, "Tap to close");
+    lv_obj_t *hint = lv_label_create(page);
+    lv_label_set_text(hint, "Swipe up to close");
     lv_obj_set_style_text_font(hint, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(hint, lv_color_hex(0x808080), 0);
     lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -24);
+    if (wallpaper != NULL) FileExplorer_wallpaper_button(page, hint, wallpaper);
 }
 
 // Decoded once into a canvas: the image cache is off (CONFIG_LV_CACHE_DEF_SIZE=0), a file source would be decoded
 // again on every redraw.
-static void FileExplorer_load_picture(lv_timer_t *t) {
-    LV_UNUSED(t);
-    FileExplorer_load_timer = NULL;             // repeat count 1: LVGL deletes it after this call
-    lv_obj_t *v = FileExplorer_viewer;
-    if (v == NULL) return;
-    lv_obj_clean(v);
-
-    const int32_t w = (int32_t)FileExplorer_pic_header.w;
-    const int32_t h = (int32_t)FileExplorer_pic_header.h;
-    lv_draw_buf_t *buf = lv_draw_buf_create((uint32_t)w, (uint32_t)h, LV_COLOR_FORMAT_RGB565, LV_STRIDE_AUTO);
-    if (buf == NULL) {
-        FileExplorer_viewer_text(v, "Out of memory.");
+static void FileExplorer_decode(lv_obj_t *page, FileExplorer_page_t *p) {
+    p->pending = false;
+    lv_obj_clean(page);
+    const char *name = FileExplorer_row_name(p->row);
+    lv_image_header_t header;
+    if (lv_image_decoder_get_info(p->path, &header) != LV_RESULT_OK) {
+        FileExplorer_info(page, name, "Cannot decode this picture.\nPNG, baseline JPEG and 16 / 24 / 32-bit BMP only.",
+                          NULL);
         return;
     }
-    lv_obj_t *canvas = lv_canvas_create(v);
+    const int32_t w = (int32_t)header.w;
+    const int32_t h = (int32_t)header.h;
+    if (w > FE_SCREEN_W || h > FE_SCREEN_H) {
+        // The wallpaper decoder scales it down: still offered.
+        char text[96];
+        lv_snprintf(text, sizeof(text), "%d x %d px\nToo large to preview (max %d x %d).", (int)w, (int)h,
+                    FE_SCREEN_W, FE_SCREEN_H);
+        FileExplorer_info(page, name, text, p);
+        return;
+    }
+    lv_draw_buf_t *buf = lv_draw_buf_create((uint32_t)w, (uint32_t)h, LV_COLOR_FORMAT_RGB565, LV_STRIDE_AUTO);
+    if (buf == NULL) {
+        FileExplorer_viewer_text(page, "Out of memory.");
+        return;
+    }
+    lv_obj_t *canvas = lv_canvas_create(page);
     lv_obj_add_event_cb(canvas, FileExplorer_canvas_deleted, LV_EVENT_DELETE, buf);
     lv_canvas_set_draw_buf(canvas, buf);
     lv_canvas_fill_bg(canvas, lv_color_black(), LV_OPA_COVER);   // transparent PNG areas
@@ -230,14 +315,14 @@ static void FileExplorer_load_picture(lv_timer_t *t) {
     lv_canvas_init_layer(canvas, &layer);
     lv_draw_image_dsc_t dsc;
     lv_draw_image_dsc_init(&dsc);
-    dsc.src = FileExplorer_pic_path;
+    dsc.src = p->path;
     const lv_area_t area = { 0, 0, w - 1, h - 1 };
     lv_draw_image(&layer, &dsc, &area);
     lv_canvas_finish_layer(canvas, &layer);
     lv_obj_center(canvas);
 
-    lv_obj_t *caption = lv_label_create(v);
-    lv_label_set_text_fmt(caption, "%s  %d x %d", FileExplorer_pic_name, (int)w, (int)h);
+    lv_obj_t *caption = lv_label_create(page);
+    lv_label_set_text_fmt(caption, "%s  %d x %d", name, (int)w, (int)h);
     lv_obj_set_style_text_font(caption, &lv_font_montserrat_14, 0);
     lv_obj_set_style_bg_color(caption, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(caption, LV_OPA_60, 0);
@@ -245,6 +330,182 @@ static void FileExplorer_load_picture(lv_timer_t *t) {
     lv_obj_set_style_pad_ver(caption, 4, 0);
     lv_obj_set_style_radius(caption, 6, 0);
     lv_obj_align(caption, LV_ALIGN_BOTTOM_MID, 0, -16);
+    FileExplorer_wallpaper_button(page, caption, p);
+}
+
+// One page per run: current, then next, then previous. Not under the finger nor while sliding: it blocks the LVGL
+// task. Next / previous only once untouched FE_PRELOAD_IDLE_MS, so a quick next swipe does not wait for them.
+static void FileExplorer_load_next(lv_timer_t *t) {
+    if (FileExplorer_held || FileExplorer_sliding) return;
+    static const uint8_t FileExplorer_order[] = { FE_CUR, FE_NEXT, FE_PREV };
+    for (size_t i = 0; i < sizeof(FileExplorer_order); i++) {
+        lv_obj_t *page = FileExplorer_pages[FileExplorer_order[i]];
+        FileExplorer_page_t *p = (page != NULL) ? lv_obj_get_user_data(page) : NULL;
+        if (p == NULL || !p->pending) continue;
+        if (FileExplorer_order[i] != FE_CUR && lv_display_get_inactive_time(NULL) < FE_PRELOAD_IDLE_MS) return;
+        FileExplorer_decode(page, p);
+        lv_timer_reset(t);
+        return;
+    }
+    lv_timer_pause(t);
+}
+
+static lv_obj_t *FileExplorer_page_create(void) {
+    lv_obj_t *page = lv_obj_create(FileExplorer_viewer);
+    lv_obj_remove_style_all(page);
+    lv_obj_set_size(page, LV_PCT(100), LV_PCT(100));
+    lv_obj_remove_flag(page, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);   // touches go to the viewer
+    return page;
+}
+
+// "Loading..." until decoded. NULL: out of memory.
+static lv_obj_t *FileExplorer_picture_page(uint32_t row) {
+    const char *name = FileExplorer_row_name(row);
+    FileExplorer_page_t *p = lv_malloc(sizeof(*p));
+    if (p == NULL) return NULL;
+    p->row = row;
+    p->pending = true;
+    lv_snprintf(p->path, sizeof(p->path), "%s/%s", FileExplorer_path, name);
+    // LVGL's decoders match "png" / "jpg" / "jpeg" / "bmp" case-sensitively; FAT names are case-insensitive
+    for (char *c = strrchr(p->path, '.'); *c != '\0'; c++) *c = (char)tolower((unsigned char)*c);
+
+    lv_obj_t *page = FileExplorer_page_create();
+    lv_obj_set_user_data(page, p);
+    lv_obj_add_event_cb(page, FileExplorer_page_deleted, LV_EVENT_DELETE, p);
+    lv_label_set_text_fmt(FileExplorer_viewer_text(page, ""), "%s\n\nLoading...", name);
+    FileExplorer_load_soon();
+    return page;
+}
+
+// dir > 0: the next picture becomes the current one.
+static void FileExplorer_shift(int dir) {
+    const int gone = (dir > 0) ? FE_PREV : FE_NEXT;
+    const int come = (dir > 0) ? FE_NEXT : FE_PREV;
+    if (FileExplorer_pages[gone] != NULL) lv_obj_delete(FileExplorer_pages[gone]);
+    FileExplorer_pages[gone] = FileExplorer_pages[FE_CUR];
+    FileExplorer_pages[FE_CUR] = FileExplorer_pages[come];
+    const FileExplorer_page_t *cur = lv_obj_get_user_data(FileExplorer_pages[FE_CUR]);
+    FileExplorer_pages[come] = FileExplorer_picture_page(FileExplorer_neighbor(cur->row, dir));
+    FileExplorer_place(0);
+}
+
+static void FileExplorer_slide_exec(void *var, int32_t x) {
+    LV_UNUSED(var);
+    FileExplorer_place(x);
+}
+
+static void FileExplorer_slide_done(lv_anim_t *a) {
+    LV_UNUSED(a);
+    FileExplorer_sliding = false;
+    if (FileExplorer_offset != 0) FileExplorer_shift(FileExplorer_offset < 0 ? 1 : -1);
+    FileExplorer_load_soon();
+}
+
+static void FileExplorer_lift_exec(void *var, int32_t y) {
+    lv_obj_set_y(var, y);
+}
+
+static void FileExplorer_lift_done(lv_anim_t *a) {
+    LV_UNUSED(a);
+    if (FileExplorer_closing) {
+        lv_obj_delete_async(FileExplorer_viewer);   // not from its own animation; still "sliding" until then
+        return;
+    }
+    FileExplorer_sliding = false;
+    FileExplorer_load_soon();
+}
+
+static void FileExplorer_animate(lv_anim_exec_xcb_t exec, int32_t from, int32_t to, lv_anim_completed_cb_t done) {
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, FileExplorer_viewer);
+    lv_anim_set_exec_cb(&a, exec);
+    lv_anim_set_values(&a, from, to);
+    lv_anim_set_duration(&a, FE_SLIDE_MS);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_completed_cb(&a, done);
+    FileExplorer_sliding = true;
+    lv_anim_start(&a);
+}
+
+// End of a horizontal drag: on to the picture dragged in, or back. flick: quick swipe, less travel needed.
+static void FileExplorer_settle(bool flick) {
+    const int32_t need = flick ? FE_FLICK_MIN : FE_SWIPE_MIN;
+    int32_t to = 0;
+    if (FileExplorer_offset <= -need && FileExplorer_pages[FE_NEXT] != NULL) to = -FE_SCREEN_W;
+    if (FileExplorer_offset >= need && FileExplorer_pages[FE_PREV] != NULL) to = FE_SCREEN_W;
+    FileExplorer_animate(FileExplorer_slide_exec, FileExplorer_offset, to, FileExplorer_slide_done);
+}
+
+// End of an upward drag: the viewer goes up and closes, or comes back down.
+static void FileExplorer_lift(int32_t y, bool flick) {
+    FileExplorer_closing = y <= -FE_CLOSE_MIN || (flick && y <= -FE_FLICK_MIN);
+    FileExplorer_animate(FileExplorer_lift_exec, y, FileExplorer_closing ? -FE_SCREEN_H : 0, FileExplorer_lift_done);
+}
+
+// Horizontal drag: carousel. Upward drag: close. Taps and anything else: ignored.
+static void FileExplorer_viewer_event(lv_event_t *e) {
+    const lv_event_code_t code = lv_event_get_code(e);
+    lv_indev_t *indev = lv_indev_active();
+    if (indev == NULL) return;
+    lv_point_t pt;
+    lv_indev_get_point(indev, &pt);            // after a release: its last pressed point
+    if (code == LV_EVENT_PRESSED) {
+        FileExplorer_held = true;
+        FileExplorer_press = pt;
+        FileExplorer_press_tick = lv_tick_get();
+        FileExplorer_touch = FileExplorer_sliding ? FE_TOUCH_IGNORED : FE_TOUCH_PENDING;
+        return;
+    }
+    const int32_t dx = pt.x - FileExplorer_press.x;
+    const int32_t dy = pt.y - FileExplorer_press.y;
+    if (FileExplorer_touch == FE_TOUCH_PENDING && (LV_ABS(dx) > FE_SWIPE_START || LV_ABS(dy) > FE_SWIPE_START)) {
+        const bool carousel = FileExplorer_pages[FE_PREV] != NULL || FileExplorer_pages[FE_NEXT] != NULL;
+        if (LV_ABS(dx) > LV_ABS(dy)) {
+            FileExplorer_touch = carousel ? FE_TOUCH_SLIDE : FE_TOUCH_IGNORED;
+        } else {
+            FileExplorer_touch = (dy < 0) ? FE_TOUCH_CLOSE : FE_TOUCH_IGNORED;
+        }
+    }
+    if (code == LV_EVENT_PRESSING) {
+        if (FileExplorer_touch == FE_TOUCH_SLIDE) FileExplorer_place(dx);
+        if (FileExplorer_touch == FE_TOUCH_CLOSE) lv_obj_set_y(FileExplorer_viewer, LV_MIN(dy, 0));
+        return;
+    }
+    // RELEASED / PRESS_LOST
+    FileExplorer_held = false;
+    const bool flick = lv_tick_elaps(FileExplorer_press_tick) <= FE_FLICK_MS;
+    if (FileExplorer_touch == FE_TOUCH_SLIDE) {
+        FileExplorer_place(dx);
+        FileExplorer_settle(flick);
+    } else if (FileExplorer_touch == FE_TOUCH_CLOSE) {
+        FileExplorer_lift(LV_MIN(dy, 0), flick);
+    }
+    FileExplorer_touch = FE_TOUCH_IGNORED;
+}
+
+static void FileExplorer_viewer_open(void) {
+    if (FileExplorer_viewer != NULL) lv_obj_delete(FileExplorer_viewer);
+    lv_obj_t *v = lv_obj_create(FileExplorer_objects.main);
+    lv_obj_remove_style_all(v);
+    lv_obj_set_size(v, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(v, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(v, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(v, lv_color_white(), 0);
+    lv_obj_remove_flag(v, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(v, LV_OBJ_FLAG_CLICKABLE);
+    // Sized: update_eez.py prefixes any `name[] =`, local ones too.
+    static const lv_event_code_t FileExplorer_codes[4] = { LV_EVENT_PRESSED, LV_EVENT_PRESSING, LV_EVENT_RELEASED,
+                                              LV_EVENT_PRESS_LOST };
+    for (size_t i = 0; i < sizeof(FileExplorer_codes) / sizeof(FileExplorer_codes[0]); i++) {
+        lv_obj_add_event_cb(v, FileExplorer_viewer_event, FileExplorer_codes[i], NULL);
+    }
+    lv_obj_add_event_cb(v, FileExplorer_viewer_deleted, LV_EVENT_DELETE, NULL);
+    FileExplorer_viewer = v;
+    FileExplorer_offset = 0;
+    FileExplorer_touch = FE_TOUCH_IGNORED;
+    FileExplorer_load_timer = lv_timer_create(FileExplorer_load_next, FE_LOAD_DELAY_MS, NULL);
+    lv_timer_pause(FileExplorer_load_timer);
 }
 
 static void FileExplorer_size_text(const char *path, char *out, size_t len) {
@@ -267,31 +528,29 @@ static void FileExplorer_size_text(const char *path, char *out, size_t len) {
     }
 }
 
-static void FileExplorer_show_file(const char *path, const char *name) {
+// row: in the file table
+static void FileExplorer_show_file(const char *path, const char *name, uint32_t row) {
+    FileExplorer_viewer_open();
+    if (FileExplorer_row_is_picture(row)) {
+        FileExplorer_pages[FE_CUR] = FileExplorer_picture_page(row);
+        if (FileExplorer_pages[FE_CUR] != NULL) {
+            const uint32_t next = FileExplorer_neighbor(row, 1);
+            if (next != row) {
+                FileExplorer_pages[FE_NEXT] = FileExplorer_picture_page(next);
+                FileExplorer_pages[FE_PREV] = FileExplorer_picture_page(FileExplorer_neighbor(row, -1));
+            }
+            FileExplorer_place(0);
+            return;
+        }
+    }
     char text[96];
-    if (!FileExplorer_is_picture(name)) {
+    if (FileExplorer_is_picture(name)) {
+        lv_snprintf(text, sizeof(text), "Out of memory.");
+    } else {
         FileExplorer_size_text(path, text, sizeof(text));
-        FileExplorer_info(name, text);
-        return;
     }
-    // LVGL's decoders match "png" / "jpg" / "jpeg" / "bmp" case-sensitively; FAT names are case-insensitive
-    lv_strlcpy(FileExplorer_pic_path, path, sizeof(FileExplorer_pic_path));
-    for (char *c = strrchr(FileExplorer_pic_path, '.'); *c != '\0'; c++) *c = (char)tolower((unsigned char)*c);
-    lv_image_header_t *h = &FileExplorer_pic_header;
-    if (lv_image_decoder_get_info(FileExplorer_pic_path, h) != LV_RESULT_OK) {
-        FileExplorer_info(name, "Cannot decode this picture.\nPNG, baseline JPEG and 16 / 24 / 32-bit BMP only.");
-        return;
-    }
-    if (h->w > FE_SCREEN_W || h->h > FE_SCREEN_H) {
-        lv_snprintf(text, sizeof(text), "%d x %d px\nToo large to preview (max %d x %d).", (int)h->w, (int)h->h,
-                    FE_SCREEN_W, FE_SCREEN_H);
-        FileExplorer_info(name, text);
-        return;
-    }
-    lv_strlcpy(FileExplorer_pic_name, name, sizeof(FileExplorer_pic_name));
-    FileExplorer_viewer_text(FileExplorer_viewer_open(), "Loading...");
-    FileExplorer_load_timer = lv_timer_create(FileExplorer_load_picture, FE_LOAD_DELAY_MS, NULL);
-    lv_timer_set_repeat_count(FileExplorer_load_timer, 1);
+    FileExplorer_pages[FE_CUR] = FileExplorer_page_create();
+    FileExplorer_info(FileExplorer_pages[FE_CUR], name, text, NULL);
 }
 
 //
@@ -324,7 +583,7 @@ static void FileExplorer_table_event(lv_event_t *e) {
     if (FileExplorer_kind == FE_KIND_DIR) {
         FileExplorer_open(path);
     } else {
-        FileExplorer_show_file(path, name);
+        FileExplorer_show_file(path, name, row);
     }
 }
 
@@ -425,10 +684,7 @@ static void FileExplorer_build(lv_obj_t *screen) {
 }
 
 bool FileExplorer_ui_back(void) {
-    if (FileExplorer_viewer != NULL) {
-        lv_obj_delete(FileExplorer_viewer);
-        return true;
-    }
+    if (FileExplorer_viewer != NULL) return true;   // swipe up closes it (see the viewer)
     return FileExplorer_explorer != NULL && FileExplorer_up();
 }
 

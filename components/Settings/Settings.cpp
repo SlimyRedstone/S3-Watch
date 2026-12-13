@@ -33,19 +33,8 @@
 #define ESP_UTILS_LOG_TAG "Settings"
 #include "esp_lib_utils.h"
 
-// XPowersLib: select AXP2101 chip and pull in templated header.
-#define XPOWERS_CHIP_AXP2101
-#include "XPowersLib.h"
 
 
-// ---------------------------------------------------------------------------
-// File-scope PMU singleton + I2C device. Independent from ClockApp's PMU
-// instance: each app gets its own dev handle on the shared bus, both can
-// read the AXP2101 at 0x34 in parallel without conflict.
-// ---------------------------------------------------------------------------
-static XPowersPMU              s_pmu;
-static bool                    s_pmu_inited = false;
-static i2c_master_dev_handle_t s_pmu_dev    = nullptr;
 
 // The C bridge below lives outside the namespace; pull the class in.
 using esp_brookesia::apps::Settings;
@@ -302,53 +291,6 @@ extern "C" {
 }
 static constexpr int SD_ICON_ID = 1001;
 static constexpr int BT_ICON_ID = 1002;
-
-
-static int pmu_reg_read(uint8_t /*addr*/, uint8_t reg, uint8_t *data, uint8_t len)
-{
-    if (s_pmu_dev == nullptr) return -1;
-    return i2c_master_transmit_receive(s_pmu_dev, &reg, 1, data, len, 100) == ESP_OK ? 0 : -1;
-}
-
-static int pmu_reg_write(uint8_t /*addr*/, uint8_t reg, uint8_t *data, uint8_t len)
-{
-    if (s_pmu_dev == nullptr) return -1;
-    uint8_t pkt[1 + 32];
-    if (len > sizeof(pkt) - 1) return -1;
-    pkt[0] = reg;
-    if (len > 0 && data != nullptr) memcpy(&pkt[1], data, len);
-    return i2c_master_transmit(s_pmu_dev, pkt, len + 1, 100) == ESP_OK ? 0 : -1;
-}
-
-static bool pmu_open()
-{
-    if (s_pmu_inited) return true;
-
-    if (s_pmu_dev == nullptr) {
-        i2c_master_bus_handle_t bus = bsp_i2c_get_handle();
-        if (bus == nullptr) return false;
-        i2c_device_config_t i2c_cfg = {};
-        i2c_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
-        i2c_cfg.device_address  = 0x34;  // AXP2101
-        i2c_cfg.scl_speed_hz    = 400000;
-        if (i2c_master_bus_add_device(bus, &i2c_cfg, &s_pmu_dev) != ESP_OK) {
-            s_pmu_dev = nullptr;
-            return false;
-        }
-    }
-
-    if (!s_pmu.begin(AXP2101_SLAVE_ADDRESS, pmu_reg_read, pmu_reg_write)) {
-        return false;
-    }
-    s_pmu.enableBattVoltageMeasure();
-    s_pmu.enableSystemVoltageMeasure();
-    s_pmu.enableVbusVoltageMeasure();                  // Battery > "USB voltage"
-    s_pmu_inited = true;
-    s_pmu.setPowerKeyPressOnTime(XPOWERS_POWERON_128MS);
-    s_pmu.setPowerKeyPressOffTime(XPOWERS_POWEROFF_4S);
-    s_pmu.setChargerConstantCurr(XPOWERS_AXP2101_CHG_CUR_400MA);
-    return true;
-}
 
 // ---------------------------------------------------------------------------
 // cJSON helpers: tolerant reads with defaults and clamping.
@@ -622,7 +564,7 @@ bool Settings::ensureLoaded()
             ESP_UTILS_LOGW("No saved settings: defaults");
             wifiListFromJson(nullptr);
         }
-        applyTimezone();                            // before ClockApp::init() reads the RTC
+        applyTimezone();                            // before init() reads the RTC
         s_sync_hash = read_sync_hash();
         ESP_UTILS_LOGI("Settings source: %s (SD card: background)", (source != nullptr) ? source : "defaults");
 
@@ -1093,33 +1035,6 @@ bool Settings::waitSdCard(uint32_t timeout_ms)
     return isSdMounted();
 }
 
-bool Settings::isCharging()
-{
-    if (!s_pmu_inited) return false;
-    return s_pmu.isVbusIn();
-}
-
-// Raw PMU readings for SettingsBattery.cpp. Register reads only (no state in
-// XPowersPMU), and the I2C master driver locks the bus: callable from the
-// LVGL task and ClockApp's sleep task alike.
-bool Settings::readBatteryInfo(BatteryInfo &out)
-{
-    out = {};
-    out.soc = -1;
-    if (!s_pmu_inited) return false;
-    out.pmu          = true;
-    out.battery      = s_pmu.isBatteryConnect();
-    out.vbus         = s_pmu.isVbusIn();
-    out.charge_state = (uint8_t)s_pmu.getChargerStatus();
-    if (out.battery) {
-        const int pct = s_pmu.getBatteryPercent();     // -1 on a read error
-        out.soc     = (pct < 0) ? -1 : std::min(pct, 100);
-        out.vbat_mv = s_pmu.getBattVoltage();
-    }
-    out.vbus_mv = out.vbus ? s_pmu.getVbusVoltage() : 0;
-    return true;
-}
-
 // ---------------------------------------------------------------------------
 // Vibration motor (GPIO18, active high). One esp_timer turns it off; a new
 // tick while one is running just extends it.
@@ -1234,12 +1149,13 @@ bool Settings::init()
 {
     ESP_UTILS_LOGI("init -> open PMU, load config, start status feed");
 
-    pmu_open();
+    pmuOpen();
 
     // SD icon now if the background mount already ended, else sdSync() adds
     // it when it does (both under the LVGL lock).
     ensureLoaded();
     showSdIcon();
+    timeFromRtc();                                     // after ensureLoaded(): TZ set
 
     // Wi-Fi: connect now, or stand by for an app's request (wifi.disabled_on_boot).
     applyWifi();
@@ -1274,12 +1190,16 @@ bool Settings::init()
         }
     }
 
+    // AOD, sleep, wake-ups, button click, power key.
+    powerInit();
+
     return true;
 }
 
 bool Settings::deinit()
 {
     ESP_UTILS_LOGI("deinit");
+    powerDeinit();
     if (_status_timer != nullptr) {
         lv_timer_del(_status_timer);
         _status_timer = nullptr;
@@ -1398,11 +1318,10 @@ void Settings::onStatusTimer(lv_timer_t *t)
     batteryTick();
     refreshBatteryLabels();
 
-    if (!s_pmu_inited) return;
-
-    int  pct        = (int)s_pmu.getBatteryPercent();
-    bool charging   = s_pmu.isCharging();
-    bool battery_ok = s_pmu.isBatteryConnect();
+    int  pct        = 0;
+    bool charging   = false;
+    bool battery_ok = false;
+    if (!statusBattery(pct, charging, battery_ok)) return;
 
     // Push to status bar. Need the phone-system Display (has getStatusBar()),
     // which we get via getSystem() -> Phone*. base::Context::getDisplay()

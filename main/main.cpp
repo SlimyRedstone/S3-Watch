@@ -13,6 +13,13 @@
 using namespace esp_brookesia;
 using AppList = std::vector<systems::base::Manager::RegistryAppInfo>;
 
+// Launcher icon order (registered names). Apps not listed come after, in registry order.
+static const char *const APP_ORDER[] = {
+	"Settings", "Clock", "Calculator","FileExplorer", "Podometer", 
+	"Recorder", "Sonometer", "Flashlight", "BLE Mouse",
+	"BLEMultiMedia", "RemoteNow", "KillSwitch",
+};
+
 static AppList enabled_apps() {
 	AppList list;
 	for (const auto &name : systems::base::App::Registry::listRegisteredNames()) {
@@ -62,8 +69,9 @@ extern "C" void app_main(void) {
 
 		boot::waitSettings();
 		AppList list = enabled_apps();
+		std::vector<std::string> order(std::begin(APP_ORDER), std::end(APP_ORDER));
 		ESP_UTILS_CHECK_FALSE_EXIT(
-				phone->installAppFromRegistry(list), "Install app registry failed");
+				phone->installAppFromRegistry(list, &order), "Install app registry failed");
 		ESP_LOGI("TIMING", "t_apps=%lld us", esp_timer_get_time());
 		start_first_app(phone, list);
 		boot::uiReady(phone);

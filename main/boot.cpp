@@ -2,7 +2,6 @@
 #include "boost/thread.hpp"
 #include "bsp/esp-bsp.h"
 #include "screen.h"
-#include "ClockApp.hpp"
 #include "Podometer.hpp"
 #include "Settings.hpp"
 #include "UserButton.hpp"
@@ -179,9 +178,9 @@ Phone *start()
     apps::Settings::restoreTimezone();             // before the ULP path dates its steps
     run_on_core(1, []() { bsp_i2c_init(); });
     apps::Podometer::handleUlpWakeAndSleep();      // ULP batch: back to sleep, no return
-    apps::ClockApp::handleSmartShutdownWake();     // Smart Shutdown timer: no return
+    apps::Settings::handleSmartShutdownWake();     // Smart Shutdown timer: no return
     configure_pm();
-    apps::ClockApp::powerUpAfterUlpSleep();        // rails up before display and touch
+    apps::Settings::powerUpAfterUlpSleep();        // rails up before display and touch
     apps::UserButton::begin();
 
     const lvgl_port_cfg_t port_cfg = {
@@ -207,7 +206,7 @@ Phone *start()
     ESP_LOGI("TIMING", "t_display=%lld us", esp_timer_get_time());
 
     apps::Podometer::startBackgroundService();
-    apps::ClockApp::setBacklight(false);
+    apps::Settings::setBacklight(false);
     LvLock::registerCallbacks(lvgl_lock, []() {
         bsp_display_unlock();
         return true;
@@ -247,12 +246,13 @@ static void status_bar_clock(lv_timer_t *t)
 
 void uiReady(Phone *phone)
 {
-    apps::ClockApp::setBacklight(true);
+    apps::Settings::setBacklight(true);
     lv_timer_create(status_bar_clock, 500, phone);
     auto &display = phone->getDisplay();
     lv_obj_t *area = display.getStatusBar()->getAreaObject(0);   // the bar's main object has no getter
     wallpaper::load(display.getMainScreenObject(), area != nullptr ? lv_obj_get_parent(area) : nullptr);
     apps::Settings::setWallpaperEraser(&wallpaper::erase);
+    apps::Settings::setWallpaperSetter(&wallpaper::set);
 }
 
 static void start_mem_info(Phone *phone)

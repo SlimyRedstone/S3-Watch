@@ -84,7 +84,7 @@ constexpr size_t   SHA256_LEN         = 32;
 constexpr const char *TEMP_DIR        = BSP_SD_MOUNT_POINT "/.temp";
 
 // One check/download/install at a time. True for the whole worker and the
-// install, not while the install prompt waits: ClockApp does not sleep
+// install, not while the install prompt waits: the watch does not sleep
 // meanwhile (Settings::isFirmwareBusy()). Stays true after a successful
 // install, until the restart.
 std::atomic<bool> s_busy{false};

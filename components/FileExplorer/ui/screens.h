@@ -29,7 +29,8 @@ void FileExplorer_tick_screen(int screen_index);
 
 void FileExplorer_create_screens();
 
-// Back gesture: closes the picture / file info, else goes up one folder. false: at the SD card root.
+// Back gesture: ignored while a picture / file info shows (swipe up closes it), else goes up one folder.
+// false: at the SD card root.
 bool FileExplorer_ui_back(void);
 
 #ifdef __cplusplus
