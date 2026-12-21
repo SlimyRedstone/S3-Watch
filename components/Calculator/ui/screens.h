@@ -23,9 +23,9 @@ typedef struct _objects_t {
     lv_obj_t *execute_matrix;
     lv_obj_t *display_container;
     lv_obj_t *result_label;
-} objects_t;
+} Calculator_objects_t;
 
-extern objects_t Calculator_objects;
+extern Calculator_objects_t Calculator_objects;
 
 void Calculator_create_screen_main();
 void Calculator_tick_screen_main();

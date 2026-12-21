@@ -10,7 +10,7 @@
 
 #include <string.h>
 
-objects_t BLEMultiMedia_objects;
+BLEMultiMedia_objects_t BLEMultiMedia_objects;
 lv_obj_t *BLEMultiMedia_tick_value_change_obj;
 
 void BLEMultiMedia_create_screen_main() {

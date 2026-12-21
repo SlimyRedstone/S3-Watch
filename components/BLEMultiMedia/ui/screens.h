@@ -15,9 +15,9 @@ typedef struct _objects_t {
     lv_obj_t *connection_dropmenu;
     lv_obj_t *connection_label;
     lv_obj_t *media_buttons;
-} objects_t;
+} BLEMultiMedia_objects_t;
 
-extern objects_t BLEMultiMedia_objects;
+extern BLEMultiMedia_objects_t BLEMultiMedia_objects;
 
 enum ScreensEnum {
     SCREEN_ID_MAIN = 1,

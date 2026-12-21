@@ -23,9 +23,9 @@ typedef struct _objects_t {
     lv_obj_t *sd_card_size_label2;
     lv_obj_t *spectrum_canvas;
     lv_obj_t *volume_slider;
-} objects_t;
+} Recorder_objects_t;
 
-extern objects_t Recorder_objects;
+extern Recorder_objects_t Recorder_objects;
 
 enum ScreensEnum {
     SCREEN_ID_MAIN = 1,

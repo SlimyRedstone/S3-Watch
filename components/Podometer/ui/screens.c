@@ -10,7 +10,7 @@
 
 #include <string.h>
 
-objects_t Podometer_objects;
+Podometer_objects_t Podometer_objects;
 lv_obj_t *Podometer_tick_value_change_obj;
 
 static void Podometer_event_handler_cb_main_sensitivity_slider(lv_event_t *e) {

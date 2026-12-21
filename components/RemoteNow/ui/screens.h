@@ -20,9 +20,9 @@ typedef struct _objects_t {
     lv_obj_t *matrix;
     lv_obj_t *arming_button;
     lv_obj_t *arming_button_label;
-} objects_t;
+} RemoteNow_objects_t;
 
-extern objects_t RemoteNow_objects;
+extern RemoteNow_objects_t RemoteNow_objects;
 
 void RemoteNow_create_screen_main();
 void RemoteNow_tick_screen_main();

@@ -10,7 +10,7 @@
 
 #include <string.h>
 
-objects_t RemoteNow_objects;
+RemoteNow_objects_t RemoteNow_objects;
 
 //
 // Event handlers
@@ -130,7 +130,7 @@ void RemoteNow_tick_screen_by_id(enum ScreensEnum screenId) {
 // Fonts
 //
 
-ext_font_desc_t RemoteNow_fonts[] = {
+RemoteNow_ext_font_desc_t RemoteNow_fonts[] = {
 #if LV_FONT_MONTSERRAT_8
     { "MONTSERRAT_8", &lv_font_montserrat_8 },
 #endif

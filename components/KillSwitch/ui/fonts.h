@@ -12,10 +12,10 @@ extern "C" {
 typedef struct _ext_font_desc_t {
     const char *name;
     const void *font_ptr;
-} ext_font_desc_t;
+} KillSwitch_ext_font_desc_t;
 #endif
 
-extern ext_font_desc_t KillSwitch_fonts[];
+extern KillSwitch_ext_font_desc_t KillSwitch_fonts[];
 
 #ifdef __cplusplus
 }

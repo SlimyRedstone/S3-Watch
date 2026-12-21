@@ -24,9 +24,9 @@ typedef struct _objects_t {
     lv_obj_t *step_icon_img;
     lv_obj_t *step_spinbox_decr_button;
     lv_obj_t *step_spinbox_incr_button;
-} objects_t;
+} Podometer_objects_t;
 
-extern objects_t Podometer_objects;
+extern Podometer_objects_t Podometer_objects;
 
 enum ScreensEnum {
     SCREEN_ID_MAIN = 1,

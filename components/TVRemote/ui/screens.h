@@ -30,9 +30,9 @@ typedef struct _objects_t {
     lv_obj_t *obj1;
     lv_obj_t *right_container;
     lv_obj_t *volume_matrix;
-} objects_t;
+} TVRemote_objects_t;
 
-extern objects_t TVRemote_objects;
+extern TVRemote_objects_t TVRemote_objects;
 
 void TVRemote_create_screen_main();
 void TVRemote_tick_screen_main();

@@ -15,10 +15,10 @@ extern const lv_font_t ClockApp_ui_font_poppins_20_1bpp;
 typedef struct _ext_font_desc_t {
     const char *name;
     const void *font_ptr;
-} ext_font_desc_t;
+} ClockApp_ext_font_desc_t;
 #endif
 
-extern ext_font_desc_t ClockApp_fonts[];
+extern ClockApp_ext_font_desc_t ClockApp_fonts[];
 
 #ifdef __cplusplus
 }

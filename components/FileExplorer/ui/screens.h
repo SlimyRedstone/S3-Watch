@@ -17,9 +17,9 @@ enum ScreensEnum {
 
 typedef struct _objects_t {
     lv_obj_t *main;
-} objects_t;
+} FileExplorer_objects_t;
 
-extern objects_t FileExplorer_objects;
+extern FileExplorer_objects_t FileExplorer_objects;
 
 void FileExplorer_create_screen_main();
 void FileExplorer_tick_screen_main();

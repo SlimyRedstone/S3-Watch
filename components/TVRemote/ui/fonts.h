@@ -15,10 +15,10 @@ extern const lv_font_t TVRemote_ui_font_mplus_rounded_36_1bpp;
 typedef struct _ext_font_desc_t {
     const char *name;
     const void *font_ptr;
-} ext_font_desc_t;
+} TVRemote_ext_font_desc_t;
 #endif
 
-extern ext_font_desc_t TVRemote_fonts[];
+extern TVRemote_ext_font_desc_t TVRemote_fonts[];
 
 #ifdef __cplusplus
 }

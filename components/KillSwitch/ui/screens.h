@@ -17,9 +17,9 @@ enum ScreensEnum {
 
 typedef struct _objects_t {
     lv_obj_t *main;
-} objects_t;
+} KillSwitch_objects_t;
 
-extern objects_t KillSwitch_objects;
+extern KillSwitch_objects_t KillSwitch_objects;
 
 void KillSwitch_create_screen_main();
 void KillSwitch_tick_screen_main();

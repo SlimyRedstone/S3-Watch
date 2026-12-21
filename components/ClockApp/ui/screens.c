@@ -10,7 +10,7 @@
 
 #include <string.h>
 
-objects_t ClockApp_objects;
+ClockApp_objects_t ClockApp_objects;
 
 //
 // Event handlers
@@ -208,7 +208,7 @@ void ClockApp_tick_screen_by_id(enum ScreensEnum screenId) {
 // Fonts
 //
 
-ext_font_desc_t ClockApp_fonts[] = {
+ClockApp_ext_font_desc_t ClockApp_fonts[] = {
     { "manrope_96_1bpp", &ClockApp_ui_font_manrope_96_1bpp },
     { "poppins_20_1bpp", &ClockApp_ui_font_poppins_20_1bpp },
 #if LV_FONT_MONTSERRAT_8

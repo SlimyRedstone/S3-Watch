@@ -10,7 +10,7 @@
 
 #include <string.h>
 
-objects_t KillSwitch_objects;
+KillSwitch_objects_t KillSwitch_objects;
 
 //
 // Event handlers
@@ -70,7 +70,7 @@ void KillSwitch_tick_screen_by_id(enum ScreensEnum screenId) {
 // Fonts
 //
 
-ext_font_desc_t KillSwitch_fonts[] = {
+KillSwitch_ext_font_desc_t KillSwitch_fonts[] = {
 #if LV_FONT_MONTSERRAT_8
     { "MONTSERRAT_8", &lv_font_montserrat_8 },
 #endif

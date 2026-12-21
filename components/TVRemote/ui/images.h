@@ -15,10 +15,10 @@ extern const lv_img_dsc_t TVRemote_img_power_button_off_icon;
 typedef struct _ext_img_desc_t {
     const char *name;
     const lv_img_dsc_t *img_dsc;
-} ext_img_desc_t;
+} TVRemote_ext_img_desc_t;
 #endif
 
-extern const ext_img_desc_t TVRemote_images[2];
+extern const TVRemote_ext_img_desc_t TVRemote_images[2];
 
 #ifdef __cplusplus
 }

@@ -10,7 +10,7 @@
 
 #include <string.h>
 
-objects_t Recorder_objects;
+Recorder_objects_t Recorder_objects;
 lv_obj_t *Recorder_tick_value_change_obj;
 
 static void Recorder_event_handler_cb_main_record_led(lv_event_t *e) {

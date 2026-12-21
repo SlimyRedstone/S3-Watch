@@ -10,7 +10,7 @@
 
 #include <string.h>
 
-objects_t TVRemote_objects;
+TVRemote_objects_t TVRemote_objects;
 
 //
 // Event handlers
@@ -439,7 +439,7 @@ void TVRemote_tick_screen_by_id(enum ScreensEnum screenId) {
 // Fonts
 //
 
-ext_font_desc_t TVRemote_fonts[] = {
+TVRemote_ext_font_desc_t TVRemote_fonts[] = {
     { "mplus_rounded_48_1bpp", &TVRemote_ui_font_mplus_rounded_48_1bpp },
     { "mplus_rounded_36_1bpp", &TVRemote_ui_font_mplus_rounded_36_1bpp },
 #if LV_FONT_MONTSERRAT_8

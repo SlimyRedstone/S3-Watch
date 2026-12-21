@@ -25,9 +25,9 @@ typedef struct _objects_t {
     lv_obj_t *date_label;
     lv_obj_t *obj0;
     lv_obj_t *white_container;
-} objects_t;
+} ClockApp_objects_t;
 
-extern objects_t ClockApp_objects;
+extern ClockApp_objects_t ClockApp_objects;
 
 void ClockApp_create_screen_main();
 void ClockApp_tick_screen_main();

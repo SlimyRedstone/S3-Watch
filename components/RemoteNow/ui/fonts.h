@@ -12,10 +12,10 @@ extern "C" {
 typedef struct _ext_font_desc_t {
     const char *name;
     const void *font_ptr;
-} ext_font_desc_t;
+} RemoteNow_ext_font_desc_t;
 #endif
 
-extern ext_font_desc_t RemoteNow_fonts[];
+extern RemoteNow_ext_font_desc_t RemoteNow_fonts[];
 
 #ifdef __cplusplus
 }

@@ -10,7 +10,7 @@
 
 #include <string.h>
 
-objects_t Calculator_objects;
+Calculator_objects_t Calculator_objects;
 
 //
 // Event handlers
@@ -215,7 +215,7 @@ void Calculator_tick_screen_by_id(enum ScreensEnum screenId) {
 // Fonts
 //
 
-ext_font_desc_t Calculator_fonts[] = {
+Calculator_ext_font_desc_t Calculator_fonts[] = {
 #if LV_FONT_MONTSERRAT_8
     { "MONTSERRAT_8", &lv_font_montserrat_8 },
 #endif

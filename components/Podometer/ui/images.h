@@ -14,10 +14,10 @@ extern const lv_img_dsc_t Podometer_img_step_icon;
 typedef struct _ext_img_desc_t {
     const char *name;
     const lv_img_dsc_t *img_dsc;
-} ext_img_desc_t;
+} Podometer_ext_img_desc_t;
 #endif
 
-extern const ext_img_desc_t Podometer_images[1];
+extern const Podometer_ext_img_desc_t Podometer_images[1];
 
 
 #ifdef __cplusplus
