@@ -8,7 +8,7 @@
 
 /* ======================= Screen settings ======================= */
 
-#define SCREEN_DRIVER_BSP      0   // Waveshare BSP + esp_lvgl_port (as before components/Screen)
+#define SCREEN_DRIVER_BSP      0   // esp_lcd SH8601 + esp_lvgl_port, BSP settings (screen_bsp.c)
 #define SCREEN_DRIVER_CUSTOM   1   // components/Screen/screen_custom.c
 
 #define SCREEN_DRIVER          SCREEN_DRIVER_BSP

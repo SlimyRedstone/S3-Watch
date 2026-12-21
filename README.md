@@ -61,6 +61,10 @@ installed into a launcher.
 - **Calculator**: + - x / with x and / first, "," for decimals, numbers grouped by spaces (1 234 567,89).
   Results from 1 000 000 and below 0,001 use metric prefixes, two decimals max (1,23M, 500u; f to E).
   "C": last character, held: everything. "=": result, which the next operator continues at full precision.
+- **TV Remote**: TV decoder remote over Wi-Fi (HTTP GET `/remoteControl/cmd` per key): power (long press), menu, back, arrows,
+  OK, channel +/-, volume +/-, mute. A held key repeats. Needs `apps/tv_remote.json` on the SD card, e.g.
+  `{"ip_address":"192.168.1.10","port":8080,"delay_between_executions_ms":100}` (delay = gap between repeated
+  requests), and a saved Wi-Fi network; buttons stay disabled until connected.
 
 ## Build and flash
 

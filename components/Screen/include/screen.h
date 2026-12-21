@@ -2,14 +2,14 @@
  * Screen: display bring-up and panel control, with two interchangeable drivers.
  *
  *   SCREEN_DRIVER at the top of components/Screen/screen.c
- *     - SCREEN_DRIVER_BSP   : Waveshare BSP + esp_lvgl_port (bsp_display_start_with_config)
+ *     - SCREEN_DRIVER_BSP   : esp_lcd SH8601 driver + esp_lvgl_port, set up as the Waveshare BSP does (screen_bsp.c)
  *     - SCREEN_DRIVER_CUSTOM: own QSPI driver in this component (screen_custom.c)
  *   Both are compiled in; changing the define recompiles screen.c only.
  *
  * Both drivers keep esp_lvgl_port for the LVGL task, tick and lock, so
  * bsp_display_lock()/bsp_display_unlock() work the same with either one.
  * Panel commands (brightness, sleep) must go through this API, not through
- * bsp_display_*(): the BSP functions do nothing with the custom driver.
+ * bsp_display_*(): the BSP's display is never started, its functions do nothing.
  */
 #pragma once
 

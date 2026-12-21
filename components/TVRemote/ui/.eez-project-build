@@ -1,0 +1,20 @@
+{
+  "files": [
+    "actions.h",
+    "fonts.h",
+    "fonts/ui_font_mplus_rounded_36_1bpp.c",
+    "fonts/ui_font_mplus_rounded_48_1bpp.c",
+    "images.c",
+    "images.h",
+    "images/ui_image_power_button_icon.c",
+    "images/ui_image_power_button_off_icon.c",
+    "screens.c",
+    "screens.h",
+    "structs.h",
+    "styles.c",
+    "styles.h",
+    "ui.c",
+    "ui.h",
+    "vars.h"
+  ]
+}

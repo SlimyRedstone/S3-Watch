@@ -86,7 +86,7 @@
  * saved by dropping anything else, and the remaining rails are small.
  *
  * The panel is put to sleep properly instead, with DISPOFF + SLPIN via
- * bsp_display_enter_sleep(), which is the only way to quieten a display that
+ * screen_enter_sleep(), which is the only way to quieten a display that
  * shares the CPU rail.
  *
  * The risk of getting this wrong is not symmetric. Cutting a rail is a one-way

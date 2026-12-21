@@ -8,6 +8,8 @@ Run from this app's folder:
     python update_eez.py
 
 Idempotent. Re-running is safe.
+Struct members (`.name`, `->name`) are never renamed, only their values;
+members wrongly prefixed by older versions are restored.
 """
 
 import re
@@ -49,6 +51,10 @@ VAR_RE  = re.compile(
     r'\w+(?:\s*\*+)?\s+(\w+)\s*(?:=[^;{}]*?)?;',
     re.M
 )
+# Optional `.` / `->` before a name: the name is a struct member, left as is.
+MEMBER_RE = r'((?:\.|->)\s*)?'
+# Member prefixed by an older version of this script: `.FileExplorer_cache` -> `.cache`.
+BAD_MEMBER_RE = re.compile(r'(\.|->)(\s*)' + re.escape(APP_NAME) + r'_(\w+)')
 
 
 def collect_names(text: str) -> set:
@@ -81,22 +87,24 @@ def main() -> int:
         except UnicodeDecodeError:
             pass
 
-    if not all_names:
+    pattern = None
+    if all_names:
+        # Sort longest-first so substring collisions don't truncate replacements.
+        sorted_names = sorted(all_names, key=len, reverse=True)
+        pattern = re.compile(MEMBER_RE + r'\b(' + '|'.join(re.escape(n) for n in sorted_names) + r')\b')
+        print(f"Renaming {len(all_names)} symbol(s) with prefix '{APP_NAME}_':")
+        for n in sorted_names:
+            print(f"    {n}  ->  {APP_NAME}_{n}")
+    else:
         print("  = no symbols to rename. (already prefixed?)")
-        return 0
-
-    # Sort longest-first so substring collisions don't truncate replacements.
-    sorted_names = sorted(all_names, key=len, reverse=True)
-    pattern = re.compile(r'\b(' + '|'.join(re.escape(n) for n in sorted_names) + r')\b')
 
     def repl(m: re.Match) -> str:
-        n = m.group(1)
-        return n if n.startswith(APP_NAME + "_") else f"{APP_NAME}_{n}"
+        member, n = m.group(1), m.group(2)
+        if member or n.startswith(APP_NAME + "_"):
+            return m.group(0)
+        return f"{APP_NAME}_{n}"
 
-    # Pass 2: substitute references everywhere in ui/.
-    print(f"Renaming {len(all_names)} symbol(s) with prefix '{APP_NAME}_':")
-    for n in sorted_names:
-        print(f"    {n}  ->  {APP_NAME}_{n}")
+    # Pass 2: substitute references everywhere in ui/, restore wrongly prefixed members.
 
     changed = 0
     for f in files:
@@ -112,7 +120,8 @@ def main() -> int:
             if line.lstrip().startswith("#include"):
                 new_lines.append(line)
             else:
-                new_lines.append(pattern.sub(repl, line))
+                line = BAD_MEMBER_RE.sub(r'\1\2\3', line)
+                new_lines.append(pattern.sub(repl, line) if pattern else line)
         new = "".join(new_lines)
         if new != original:
             f.write_text(new, encoding="utf-8", newline="\n")

@@ -1115,6 +1115,89 @@ Log: `Init static rx buffer size: 2212`, `malloc buffer fail`, `Expected to init
 - Not built. ESP toolchain compile OK: `esp_brookesia_app_launcher.cpp`, `esp_brookesia_phone.cpp`,
   `esp_brookesia_phone_display.cpp`, `main.cpp`, `boot.cpp`.
 
+### Clock: no flash when it starts (fix, `ClockApp.cpp`)
+
+- Cause: EEZ's generated `ClockApp_ui_init()` loads the main page with `lv_scr_load_anim(FADE_IN, 200 ms)`. Brookesia
+  has just loaded the app's blank default screen (`initDefaultScreen()`), so that screen shows first and the clock
+  fades in over it. Also, `saveRecentScreen(true)` right after `run()` recorded the blank screen (the fade only
+  switches the active screen on the next anim tick).
+- `run()`: `ClockApp_create_screens()` + `lv_scr_load(main)`, no animation. `ui/` untouched. `ClockApp_ui_tick()`
+  is not used (the tick calls `ClockApp_tick_screen_main()` itself).
+- Other EEZ apps keep the 200 ms fade (same generated `ui.c`).
+- Not built. ESP toolchain compile OK: `ClockApp.cpp`.
+
+### Green flash at cold boot; `managed_components/` back to upstream (`components/Screen`)
+
+- Cause: the BSP's `lcd_init_cmds[]` ends with `{0x51, 0xFF}` (full brightness) right after DISPON. After
+  power-up the panel GRAM holds random data (green), lit until the first LVGL frame overwrote it and `boot.cpp`
+  set the backlight off.
+- `managed_components/` restored from the registry archives (BSP 1.0.6, esp_lcd_sh8601 2.0.0): every component
+  matches its `CHECKSUMS.json`. The older local edits there (never in git) are gone:
+  - BSP: shorter init delays, `bsp_display_enter_sleep()` (+ `display.h` declaration), `buff_dma` in the unused
+    `bsp_display_start()`, a commented-out define;
+  - `esp_lcd_sh8601.c`: shorter reset delays (10/150 -> 5/15 ms, SWRESET 80 -> 5 ms).
+- `screen_bsp.c` (`SCREEN_DRIVER_BSP`, the default) no longer calls `bsp_display_start_with_config()`. It sets up
+  the same pins / panel / LVGL / touch itself with the unmodified `esp_lcd_sh8601` driver:
+  - SPI bus + QSPI panel IO (`SH8601_PANEL_*_QSPI_CONFIG`, 40 MHz), own init table = the BSP's without the final
+    `{0x51, 0xFF}`, with the short delays (SLPOUT 20 ms, others 5 ms); own GPIO reset 5 / 15 ms
+    (`reset_gpio_num = -1`, `esp_lcd_panel_reset()` not called); gap 0x16, DISPON;
+  - black frame at brightness 0 (32-line stripes, 26 KB internal DMA buffer, freed after a command that waits for
+    the queued transfers), then LVGL display, touch, brightness 100 % as before;
+  - `lvgl_port_add_disp()` instead of the BSP's `lvgl_port_add_disp_rgb()`. The RGB variant called
+    `esp_lcd_rgb_panel_register_event_callbacks()` on the SH8601 handle: 5 pointers written at RGB-panel struct
+    offsets, past the end of the SH8601 allocation (heap corruption), and each flush reported done right after
+    queueing its DMA. Now flush done = DMA-done callback of the panel IO;
+  - port buffers: `draw_lines` (16) lines in PSRAM, unused (were 2 x 50 lines); internal DMA draw buffers as before;
+    `sw_rotate` on as in the BSP (no MADCTL writes from the port);
+  - touch init failure: warning, boot goes on (the BSP returned NULL: no display);
+  - brightness / backlight off / sleep (DISPOFF + SLPIN) sent on its own panel IO, same QSPI framing.
+- `idf_component.yml`: `waveshare/esp_lcd_sh8601: "*"` (2.0.0 in the lock, not public from the BSP).
+- Boot: about +20 ms for the black frame; delays otherwise as before.
+- BSP display functions (`bsp_display_brightness_set()`, ...) now do nothing (BSP display never started); only
+  `bsp_display_lock()` / `unlock()` are used, unchanged (esp_lvgl_port).
+- Custom driver (`screen_custom.c`, not in use): same `0xFF` in its init table, unchanged.
+- Not built. ESP toolchain compile OK: `screen_bsp.c` (with the sh8601 include path, which the next CMake run
+  adds), `screen.c`, `screen_custom.c`, upstream BSP and `esp_lcd_sh8601.c`, `boot.cpp`, `Settings.cpp`.
+
+### TV Remote: "Mute" in Montserrat 14 (`TVRemote.cpp`)
+
+- LVGL button matrices use one font for all items (`matrix_styling`: Montserrat 36). `volume_matrix` gets
+  `LV_OBJ_FLAG_SEND_DRAW_TASK_EVENTS` + a `LV_EVENT_DRAW_TASK_ADDED` handler: the label task whose text is "Mute"
+  gets `lv_font_montserrat_14`, centered (text area is still sized by LVGL for the 36 px font). "+" / "-" unchanged.
+- `ui/` untouched. Matches on the text: renaming the button in EEZ removes the override.
+- Not built. ESP toolchain compile OK: `TVRemote.cpp`.
+
+### `update_eez.py` (all apps): struct members no longer prefixed (fix)
+
+- The rename regex also hit designated initializers in EEZ font files: `.glyph_bitmap = glyph_bitmap` became
+  `.TVRemote_glyph_bitmap = TVRemote_glyph_bitmap` (same for `glyph_dsc`, `cmaps`, `cache`): build error.
+- A name right after `.` or `->` is now left as is; only values / references get the prefix.
+- Members wrongly prefixed by the old script (`.<App>_x`, `-><App>_x`) are restored on the next run, even when
+  there is nothing left to rename. Only ClockApp's fonts still have one (`.ClockApp_cache`, LVGL 8 branch only).
+- Same file in the 10 apps, only `APP_NAME` differs. Tested on copies of TVRemote `ui/`: fresh EEZ-like input
+  (only change vs old script = member names), old broken output repaired, re-run = no change.
+
+### TV Remote: keys over Wi-Fi (`TVRemote.cpp|hpp`, `CMakeLists.txt`)
+
+- Config: `/sdcard/apps/tv_remote.json` read at each opening: `ip_address` (required, IPv4 or host name),
+  `port` (default 8080), `delay_between_executions_ms` (default 100, 10..10000). Missing / invalid: buttons
+  disabled, reason in the log.
+- Key = GET `http://{ip_address}:{port}/remoteControl/cmd?operation=01&mode=1&key={code}`, codes from
+  `remoteActions` (remote_control.js): arrows / OK, menu / back, channel +/-, volume +/- / mute; power only on
+  long press (EEZ `LV_EVENT_LONG_PRESSED`, once).
+- Long press (LVGL long press time) on any other button: the key again `delay_between_executions_ms` after each
+  request ends, until release / slide off. EEZ `LV_EVENT_LONG_PRESSED_REPEAT` ignored (fixed 100 ms LVGL rate).
+- Requests on a `tv_remote` task (6 KB internal stack, created on open / resume, ends on pause / close), queue of
+  8 presses, 2 s timeout. Failures logged (esp_err / HTTP status), no UI.
+- Wi-Fi through Settings: `requestWifi()` on open / resume, `releaseWifi()` on pause / close / failure (a held
+  request blocks sleep). `disabled_state` (EEZ native variable, `get_var_` / `set_var_` defined here) = not
+  (config OK and Wi-Fi connected), polled every 200 ms with `TVRemote_ui_tick()`. All networks failed: request
+  dropped, buttons stay disabled until the next resume / opening.
+- Matrices matched by label text ("▲", "OK", "Mute", ...) and EEZ action argument; the D-pad matrix is
+  `TVRemote_objects.obj1` (unnamed in EEZ).
+- `CMakeLists.txt`: `REQUIRES driver Settings json esp_http_client` (Settings.hpp, cJSON, HTTP client).
+- Not built. ESP toolchain compile OK: `TVRemote.cpp` (with the include paths the next CMake run adds).
+
 ## 5. What to do now
 
 1. `idf.py build` (full build, link untested by me).
