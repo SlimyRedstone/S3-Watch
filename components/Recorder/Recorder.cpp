@@ -14,6 +14,7 @@
 // #include <sys/stat.h>
 #include <dirent.h>
 #include <strings.h>
+#include <unistd.h>
 
 #include "bsp/esp-bsp.h"
 #include "bsp_board_extra.h"
@@ -69,6 +70,9 @@ namespace {
 	static bool s_audio_inited			 = false;
 	static bool s_cpu_capped				 = false;	// discrete startRecording(): undone by stop_recording()
 	static volatile bool s_spectrum	 = true;	// FFT per block; false for a discrete recording
+	static uint32_t s_skip_samples = 0;	 // dropped at the start, read by rec_task
+	static int64_t s_last_block_us = 0;	 // rec_task: last block pushed
+	constexpr long WAV_HEADER_BYTES = 44;
 
 	// PSRAM: 12 KB that used to sit in internal SRAM for the whole uptime, even with the app closed
 	EXT_RAM_BSS_ATTR __attribute__((aligned(16))) static float s_fft_wind[FFT_N];
@@ -205,6 +209,7 @@ namespace {
 		float *audio = s_spectrum ? (float *)heap_caps_aligned_alloc(
 											 16, FFT_N * sizeof(float), MALLOC_CAP_INTERNAL)
 															: nullptr;
+		uint32_t skip = s_skip_samples;
 
 		while (s_recording) {
 			size_t bytes_read = 0;
@@ -225,7 +230,12 @@ namespace {
 				mono[i] = (int16_t)m;
 			}
 
-			ring_push(mono, (uint32_t)frames);
+			const uint32_t dropped
+					= (skip < (uint32_t)frames) ? skip : (uint32_t)frames;
+			skip -= dropped;
+			if (dropped < (uint32_t)frames)
+				ring_push(mono + dropped, (uint32_t)frames - dropped);
+			s_last_block_us			= esp_timer_get_time();
 			TaskHandle_t writer = s_writer_task;
 			if (writer) xTaskNotifyGive(writer);
 			if (!audio) continue;
@@ -301,6 +311,7 @@ namespace {
 		s_ring_head		 = 0;
 		s_ring_tail		 = 0;
 		s_rec_start_us = esp_timer_get_time();
+		s_last_block_us = 0;
 
 		bsp_extra_codec_set_fs(SAMPLE_RATE, 16, I2S_SLOT_MODE_STEREO);
 
@@ -313,7 +324,18 @@ namespace {
 		return true;
 	}
 
-	static void stop_recording() {
+	// Samples captured from cut_from_us - CUT_MARGIN_MS on, CUT_MAX_MS at most.
+	static uint32_t samples_after(int64_t cut_from_us) {
+		using esp_brookesia::apps::Recorder;
+		if (cut_from_us <= 0) return 0;
+		int64_t us
+				= s_last_block_us - (cut_from_us - Recorder::CUT_MARGIN_MS * 1000LL);
+		if (us <= 0) return 0;
+		if (us > Recorder::CUT_MAX_MS * 1000LL) us = Recorder::CUT_MAX_MS * 1000LL;
+		return (uint32_t)(us * SAMPLE_RATE / 1000000);
+	}
+
+	static void stop_recording(int64_t cut_from_us = 0) {
 		if (!s_recording) return;
 		s_recording = false;
 		esp_brookesia::apps::Settings::releaseAwake();
@@ -325,7 +347,19 @@ namespace {
 		s_capturing = false;	 // rec_task never started
 		while (s_writer_task != nullptr) vTaskDelay(pdMS_TO_TICKS(10));
 		s_spectrum = true;   // after the task: the next recording's default
+		s_skip_samples = 0;
 		if (s_wav) {
+			const uint32_t total = s_data_bytes / sizeof(int16_t);
+			uint32_t cut				 = samples_after(cut_from_us);
+			if (cut > total) cut = total;
+			if (cut > 0) {
+				s_data_bytes = (total - cut) * sizeof(int16_t);
+				fflush(s_wav);
+				ftruncate(fileno(s_wav), WAV_HEADER_BYTES + (long)s_data_bytes);
+				ESP_UTILS_LOGI(
+						"Last %lu ms dropped (button presses)",
+						(unsigned long)((uint64_t)cut * 1000 / SAMPLE_RATE));
+			}
 			write_wav_header(s_wav, SAMPLE_RATE, s_data_bytes);
 			fflush(s_wav);
 			fclose(s_wav);
@@ -659,8 +693,13 @@ namespace esp_brookesia::apps {
 		if (s_recording) return false;
 		ensure_audio_init();
 		s_spectrum = !discrete;   // read by the capture task from its start
+		s_skip_samples
+				= discrete ?
+							(uint32_t)((uint64_t)SAMPLE_RATE * DISCRETE_SKIP_MS / 1000) :
+							0;
 		if (!start_recording()) {
-			s_spectrum = true;
+			s_spectrum		 = true;
+			s_skip_samples = 0;
 			return false;
 		}
 		if (discrete) s_cpu_capped = Settings::capCpuFrequency(DISCRETE_CPU_MHZ);
@@ -668,9 +707,9 @@ namespace esp_brookesia::apps {
 		return true;
 	}
 
-	void Recorder::stopRecording() {
+	void Recorder::stopRecording(int64_t cut_from_us) {
 		if (!s_recording) return;
-		stop_recording();
+		stop_recording(cut_from_us);
 		set_var_record_button_text("Record");
 		refresh_file_list();
 	}
@@ -678,7 +717,8 @@ namespace esp_brookesia::apps {
 	bool Recorder::isRecording() { return s_recording; }
 
 	// Deep sleep / power off mid-recording: WAV header written first.
-	[[maybe_unused]] static const bool s_sleep_hook = Settings::addSleepHook(&Recorder::stopRecording);
+	[[maybe_unused]] static const bool s_sleep_hook
+			= Settings::addSleepHook([] { Recorder::stopRecording(); });
 
 	ESP_UTILS_REGISTER_PLUGIN_WITH_CONSTRUCTOR(
 			systems::base::App, Recorder, APP_NAME, []() {

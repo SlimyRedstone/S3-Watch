@@ -46,6 +46,7 @@ namespace esp_brookesia::apps {
 		int64_t seq_first_us;
 		int64_t seq_last_us;
 		int64_t seq_up_us;	// released, end pending; 0 = none
+		int64_t seq_reported_first_us;
 		bool seq_ignore;		// cancelled or held: not reported
 		bool hold_ok;				// the press down may still give a HOLD
 	};
@@ -145,7 +146,10 @@ namespace esp_brookesia::apps {
 			const bool quick
 					= (s.seq_last_us - s.seq_first_us) <= UserButton::SEQ_WINDOW_US;
 			reset_sequence(s);
-			if (count > 0) reports[n++] = { b, Event::SEQUENCE, count, quick };
+			if (count > 0) {
+				s.seq_reported_first_us = s.seq_first_us;
+				reports[n++]						= { b, Event::SEQUENCE, count, quick };
+			}
 		}
 	}
 
@@ -327,6 +331,13 @@ namespace esp_brookesia::apps {
 
 	uint32_t UserButton::pressCount(Button button) {
 		return state(button).presses;
+	}
+
+	int64_t UserButton::sequenceStartUs(Button button) {
+		taskENTER_CRITICAL(&s_mux);	 // 64-bit read
+		const int64_t t = state(button).seq_reported_first_us;
+		taskEXIT_CRITICAL(&s_mux);
+		return t;
 	}
 
 	void UserButton::claim(

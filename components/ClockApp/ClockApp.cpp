@@ -268,7 +268,7 @@ namespace esp_brookesia::apps {
 
 	void ClockApp::stopRecording() {
 		ESP_UTILS_LOGI("Recording stopped");
-		Recorder::stopRecording();
+		Recorder::stopRecording(UserButton::sequenceStartUs());	 // clicks cut
 		updateRecordingLed();
 	}
 

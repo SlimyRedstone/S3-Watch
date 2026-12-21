@@ -1293,6 +1293,20 @@ Behaviour changes:
 - `let_touches_through()`: after `TVRemote_ui_init()`, every plain `lv_obj` container under the screen loses
   `LV_OBJ_FLAG_CLICKABLE` (none has an action). Buttons, matrices and the screen unchanged. `ui/` untouched.
 
+### Clock discrete recording: no clicks at start / end (`Recorder.cpp|hpp`, `ClockApp.cpp`, `UserButton.cpp|hpp`)
+
+- End: the stop sequence (2-press, or 4-press on a Recorder-app recording) is reported 350 ms after its last
+  release, so its 4 clicks were in the file. `Recorder::stopRecording(cut_from_us)`: audio from
+  `CUT_MARGIN_MS` (100) before that time is dropped, `CUT_MAX_MS` (3000) at most; file `ftruncate`d, header
+  rewritten. Time map: end of the last I2S block pushed. ClockApp passes `UserButton::sequenceStartUs()`.
+- Start: recording starts 350 ms after the 4th release; the I2S queue holds ~33 ms and `bsp_extra_codec_set_fs()`
+  reopens the codec, so the click there is the codec start-up pop. Discrete recordings drop their first
+  `DISCRETE_SKIP_MS` (300).
+- `UserButton::sequenceStartUs(button)`: first press of the last SEQUENCE reported (new).
+- Recorder app Record / Stop button: unchanged. Sleep hook now a lambda (`stopRecording` has a parameter).
+- Not built. ESP toolchain compile OK: `Recorder.cpp`, `ClockApp.cpp`, `UserButton.cpp`, `SettingsPower.cpp`,
+  `BLEMultiMedia.cpp`, `BLEMouse.cpp`, `main/boot.cpp`.
+
 ## 5. What to do now
 
 1. `idf.py build` (full build, link untested by me).

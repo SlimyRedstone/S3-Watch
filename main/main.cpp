@@ -15,9 +15,9 @@ using AppList = std::vector<systems::base::Manager::RegistryAppInfo>;
 
 // Launcher icon order (registered names). Apps not listed come after, in registry order.
 static const char *const APP_ORDER[] = {
-	"Settings", "Clock", "Calculator","FileExplorer", "Podometer", 
-	"Recorder", "Sonometer", "Flashlight", "BLE Mouse",
-	"BLEMultiMedia", "RemoteNow", "KillSwitch",
+	"Settings", "Clock", "Calculator","TVRemote","FileExplorer", 
+	"Podometer", "Recorder", "Sonometer", "Flashlight", 
+	"BLE Mouse", "BLEMultiMedia", "RemoteNow", "KillSwitch",
 };
 
 static AppList enabled_apps() {

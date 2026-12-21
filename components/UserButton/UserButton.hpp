@@ -42,6 +42,8 @@ public:
     static bool isPressed(Button button = Button::BOOT);
     static int64_t pressedSinceUs(Button button = Button::BOOT);   // esp_timer time, 0 when up
     static uint32_t pressCount(Button button = Button::BOOT);      // since boot: catches taps between two polls
+    // esp_timer time of the first press of the last SEQUENCE reported, 0: none yet.
+    static int64_t sequenceStartUs(Button button = Button::BOOT);
 
     // Last claim wins; only the owner can release. Drops the sequence in progress.
     static void claim(const void *owner, Callback cb = nullptr, void *arg = nullptr, Button button = Button::BOOT);
