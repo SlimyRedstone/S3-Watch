@@ -31,7 +31,7 @@ idf_component_register(
     INCLUDE_DIRS
         ${CMAKE_CURRENT_LIST_DIR}
         ${CMAKE_CURRENT_LIST_DIR}/ui
-    REQUIRES driver Settings json esp_http_client   # Wi-Fi (Settings), apps/tv_remote.json, key requests
+    REQUIRES driver json Config Wifi   # apps/tv_remote.json, Wi-Fi + key requests
     WHOLE_ARCHIVE
 )
 # Prefix common EEZ-Studio global symbols with this app's name so multiple

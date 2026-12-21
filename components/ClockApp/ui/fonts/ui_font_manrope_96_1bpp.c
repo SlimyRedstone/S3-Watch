@@ -654,7 +654,7 @@ static lv_font_fmt_txt_dsc_t font_dsc = {
     .kern_classes = 0,
     .bitmap_format = 0,
 #if LVGL_VERSION_MAJOR == 8
-    .ClockApp_cache = &ClockApp_cache
+    .cache = &ClockApp_cache
 #endif
 };
 

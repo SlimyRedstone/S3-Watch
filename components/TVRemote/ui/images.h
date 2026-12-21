@@ -18,7 +18,7 @@ typedef struct _ext_img_desc_t {
 } ext_img_desc_t;
 #endif
 
-extern const ext_img_desc_t images[2];
+extern const ext_img_desc_t TVRemote_images[2];
 
 #ifdef __cplusplus
 }

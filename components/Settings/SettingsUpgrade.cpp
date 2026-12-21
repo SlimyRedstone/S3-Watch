@@ -2,8 +2,8 @@
  * Settings > Upgrade: firmware update check, download and install.
  *
  * "Check for updates" (BUTTON_CHECK_UPDATES) -> Settings::checkForUpdates():
- *   1. Wi-Fi: requestWifi() (Settings connects to the saved networks, see
- *      SettingsWifi.cpp), then wait for the connection. Wi-Fi disabled or no
+ *   1. Wi-Fi: Wifi::start() (connects to the saved networks, see the Wifi
+ *      component), then wait for the connection. Wi-Fi disabled or no
  *      usable network saved: the user is told why, nothing else happens.
  *   2. GET cfg.upgrade.src_url: {"version":"v1.2.0","url":"<release document>"},
  *      then GET that url:
@@ -40,6 +40,8 @@
  */
 #include "Settings.hpp"
 #include "SettingsDialog.hpp"
+#include "Config.hpp"
+#include "Wifi.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -51,9 +53,7 @@
 
 #include "bsp/esp-bsp.h"
 #include "cJSON.h"
-#include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
-#include "esp_http_client.h"
 #include "esp_ota_ops.h"
 #include "esp_pthread.h"
 #include "esp_system.h"
@@ -72,8 +72,6 @@ namespace esp_brookesia::apps {
 
 namespace {
 
-constexpr int      HTTP_TIMEOUT_MS    = 15000;
-constexpr int      MAX_REDIRECTS      = 5;
 constexpr int      VERSION_JSON_MAX   = 2048;          // the version document is a few hundred bytes
 constexpr int      IO_CHUNK           = 4096;          // download, hash and install block
 constexpr uint32_t WORKER_STACK       = 12 * 1024;     // TLS handshake + cJSON + stdio
@@ -235,91 +233,26 @@ bool hash_file(const char *path, const char *tag, uint8_t out[SHA256_LEN], char 
 }
 
 // ---------------------------------------------------------------------------
-// HTTP(S)
+// HTTP(S): Wifi component
 // ---------------------------------------------------------------------------
-esp_http_client_handle_t http_new(const char *url)
-{
-    esp_http_client_config_t c = {};
-    c.url               = url;
-    c.timeout_ms        = HTTP_TIMEOUT_MS;
-    c.crt_bundle_attach = esp_crt_bundle_attach;      // HTTPS: Mozilla CA bundle (CONFIG_MBEDTLS_CERTIFICATE_BUNDLE)
-    c.user_agent        = "S3-Watch";
-    c.buffer_size       = 2048;
-    c.buffer_size_tx    = 1024;
-    return esp_http_client_init(&c);
-}
-
-// Sends the GET and reads the headers, following redirects (open/read mode
-// does not follow them by itself). Returns the HTTP status, or -1 with err set.
-int http_open(esp_http_client_handle_t client, int64_t *length, char *err, size_t err_len)
-{
-    for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
-        esp_err_t e = esp_http_client_open(client, 0);
-        if (e != ESP_OK) {
-            snprintf(err, err_len, "Cannot reach the server (%s).", esp_err_to_name(e));
-            return -1;
-        }
-        const int64_t len    = esp_http_client_fetch_headers(client);
-        const int     status = esp_http_client_get_status_code(client);
-        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
-            esp_http_client_set_redirection(client);
-            esp_http_client_close(client);
-            continue;
-        }
-        if (len < 0) {
-            snprintf(err, err_len, "No answer from the server (timeout).");
-            return -1;
-        }
-        *length = len;                                // 0 = unknown (chunked)
-        return status;
-    }
-    snprintf(err, err_len, "Too many redirections.");
-    return -1;
-}
-
-void http_free(esp_http_client_handle_t client)
-{
-    esp_http_client_close(client);
-    esp_http_client_cleanup(client);
-}
-
 // GET url, body (VERSION_JSON_MAX max) parsed as JSON. nullptr + err on failure, else the caller cJSON_Delete()s it.
 cJSON *http_get_json(const char *url, const char *what, char *err, size_t err_len)
 {
-    esp_http_client_handle_t client = http_new(url);
-    if (client == nullptr) {
-        snprintf(err, err_len, "HTTP client init failed (memory).");
-        return nullptr;
-    }
-    char *body = (char *)heap_caps_calloc(1, VERSION_JSON_MAX + 1, MALLOC_CAP_8BIT);
-    if (body == nullptr) {
-        snprintf(err, err_len, "Out of memory.");
-        http_free(client);
-        return nullptr;
-    }
-
+    Wifi::HttpResult r = {};
+    const char *body = Wifi::sendGetRequest(url, &r, VERSION_JSON_MAX);
     cJSON *j = nullptr;
-    int64_t length = 0;
-    const int status = http_open(client, &length, err, err_len);
-    if (status == 200) {
-        int total = 0;
-        bool read_ok = true;
-        while (total < VERSION_JSON_MAX) {
-            const int r = esp_http_client_read(client, body + total, VERSION_JSON_MAX - total);
-            if (r < 0) { read_ok = false; break; }
-            if (r == 0) break;
-            total += r;
-        }
-        if (!read_ok || total == 0) {
-            snprintf(err, err_len, "%s: empty or broken answer from the update server.", what);
-        } else if ((j = cJSON_Parse(body)) == nullptr) {
-            snprintf(err, err_len, "%s: the update server did not answer JSON.", what);
-        }
-    } else if (status > 0) {
-        snprintf(err, err_len, "%s: the update server answered HTTP %d.", what, status);
+    if (r.status < 0) {
+        snprintf(err, err_len, "%s", r.error);
+    } else if (r.status != 200) {
+        snprintf(err, err_len, "%s: the update server answered HTTP %d.", what, r.status);
+    } else if (body == nullptr && strcmp(r.error, "Out of memory.") == 0) {
+        snprintf(err, err_len, "%s", r.error);
+    } else if (body == nullptr || r.length == 0) {
+        snprintf(err, err_len, "%s: empty or broken answer from the update server.", what);
+    } else if ((j = cJSON_Parse(body)) == nullptr) {
+        snprintf(err, err_len, "%s: the update server did not answer JSON.", what);
     }
-    heap_caps_free(body);
-    http_free(client);
+    Wifi::freeText(body);
     return j;
 }
 
@@ -342,100 +275,41 @@ void file_name_from_url(const char *url, char *out, size_t out_len)
 
 // Downloads info.url to path through a ".part" file. Progress in the current
 // box: text with the percentage, bar below it (hidden if the size is unknown).
+struct DownloadUi {
+    const char *tag;
+    int64_t     last_ui;
+};
+
+void download_progress(int64_t done, int64_t total, void *arg)
+{
+    auto *ui = static_cast<DownloadUi *>(arg);
+    const int64_t now = esp_timer_get_time();
+    if (now - ui->last_ui < PROGRESS_EVERY_US) return;
+    ui->last_ui = now;
+    char text[160];                                   // tag (31) + 3 numbers, worst case ~110
+    const int p = percent_of(done, total);
+    if (p >= 0) {
+        snprintf(text, sizeof(text), "Downloading %s\n%d %%  (%lld / %lld KB)", ui->tag, p,
+                 (long long)(done / 1024), (long long)(total / 1024));
+    } else {
+        snprintf(text, sizeof(text), "Downloading %s\n%lld KB", ui->tag, (long long)(done / 1024));
+    }
+    ui_progress(text, p);
+}
+
 bool download_firmware(const Settings::UpdateInfo &info, const char *path, char *err, size_t err_len)
 {
-    const char *name = base_name(path);
-    char part[200];
-    snprintf(part, sizeof(part), "%s.part", path);
-
-    esp_http_client_handle_t client = http_new(info.url);
-    if (client == nullptr) {
-        snprintf(err, err_len, "HTTP client init failed (memory).");
-        return false;
-    }
-    int64_t length = 0;
-    const int status = http_open(client, &length, err, err_len);
-    if (status != 200) {
-        if (status > 0) snprintf(err, err_len, "Firmware download refused: HTTP %d.", status);
-        http_free(client);
-        return false;
-    }
-    if (length > 0 && info.size > 0 && length != info.size) {
-        snprintf(err, err_len, "The server sends %lld bytes, the release says %lld.", (long long)length,
-                 (long long)info.size);
-        http_free(client);
-        return false;
-    }
-    if (length <= 0) length = info.size;              // chunked answer: published size for the bar and the check
-
-    FILE *f = fopen(part, "wb");
-    if (f == nullptr) {
-        snprintf(err, err_len, "Cannot write .temp/%.63s on the SD card (removed?).", name);
-        http_free(client);
-        return false;
-    }
-    uint8_t *buf = io_buf_alloc();
-    if (buf == nullptr) {
-        snprintf(err, err_len, "Out of memory.");
-        fclose(f);
-        remove(part);
-        http_free(client);
-        return false;
-    }
-
-    bool ok = true;
-    int64_t total = 0;
-    int64_t last_ui = 0;
-    char text[160];                                   // tag (31) + 3 numbers, worst case ~110
-    for (;;) {
-        const int r = esp_http_client_read(client, (char *)buf, IO_CHUNK);
-        if (r < 0) {
-            snprintf(err, err_len, "Connection lost after %lld KB.", (long long)(total / 1024));
-            ok = false;
-            break;
+    DownloadUi ui = {info.tag, 0};
+    Wifi::HttpResult r = {};
+    if (!Wifi::downloadFile(info.url, path, info.size, &download_progress, &ui, &r)) {
+        if (r.status > 0 && r.status != 200) {
+            snprintf(err, err_len, "Firmware download refused: HTTP %d.", r.status);
+        } else {
+            snprintf(err, err_len, "%s", r.error);
         }
-        if (r == 0) break;                            // end of the body
-        if (fwrite(buf, 1, (size_t)r, f) != (size_t)r) {
-            snprintf(err, err_len, "SD card write failed (card full?).");
-            ok = false;
-            break;
-        }
-        total += r;
-        const int64_t now = esp_timer_get_time();
-        if (now - last_ui >= PROGRESS_EVERY_US) {
-            last_ui = now;
-            const int p = percent_of(total, length);
-            if (p >= 0) {
-                snprintf(text, sizeof(text), "Downloading %s\n%d %%  (%lld / %lld KB)", info.tag, p,
-                         (long long)(total / 1024), (long long)(length / 1024));
-            } else {
-                snprintf(text, sizeof(text), "Downloading %s\n%lld KB", info.tag, (long long)(total / 1024));
-            }
-            ui_progress(text, p);
-        }
-    }
-    if (ok && ((length > 0 && total != length) || !esp_http_client_is_complete_data_received(client))) {
-        snprintf(err, err_len, "Incomplete download (%lld of %lld bytes).", (long long)total, (long long)length);
-        ok = false;
-    }
-    if (fclose(f) != 0 && ok) {
-        snprintf(err, err_len, "SD card write failed while closing the file.");
-        ok = false;
-    }
-    heap_caps_free(buf);
-    http_free(client);
-
-    if (!ok) {
-        remove(part);
         return false;
     }
-    remove(path);                                     // an older download of the same name
-    if (rename(part, path) != 0) {
-        snprintf(err, err_len, "Cannot rename .temp/%.63s.part (errno %d).", name, errno);
-        remove(part);
-        return false;
-    }
-    ESP_UTILS_LOGI("Firmware %s saved to %s (%lld bytes)", info.tag, path, (long long)total);
+    ESP_UTILS_LOGI("Firmware %s saved to %s (%u bytes)", info.tag, path, (unsigned)r.length);
     return true;
 }
 
@@ -615,7 +489,7 @@ void install_cancelled()
 void release_wifi(bool &wifi_held)
 {
     if (wifi_held) {
-        Settings::releaseWifi();
+        Wifi::stop();
         wifi_held = false;
     }
 }
@@ -627,10 +501,10 @@ bool run_update(bool &wifi_held)
     char text[512];
     Settings::UpdateInfo info = {};
 
-    if (!Settings::isWifiConnected()) {
+    if (!Wifi::isConnected()) {
         ui_message("Firmware update", "Connecting to Wi-Fi...");
-        if (!Settings::waitWifi()) {
-            ui_message("Wi-Fi not connected", Settings::wifiStatusText());
+        if (!Wifi::wait()) {
+            ui_message("Wi-Fi not connected", Wifi::statusText());
             return false;
         }
     }
@@ -675,7 +549,7 @@ bool run_update(bool &wifi_held)
         return false;
     }
 
-    if (!Settings::waitSdCard()) {                     // worker thread: may wait for the boot-time mount
+    if (!Config::waitSdCard()) {                       // worker thread: may wait for the boot-time mount
         snprintf(text, sizeof(text),
                  "Firmware %s is available (installed: %s).\n\n"
                  "An SD card is mandatory to download it: insert one, restart the watch and check again.",
@@ -899,10 +773,10 @@ void Settings::checkForUpdates()
         ESP_UTILS_LOGW("Update check already running");
         return;
     }
-    // Settings connects (or is already connected); the worker waits for it.
-    if (!requestWifi()) {
+    // Wifi connects (or is already connected); the worker waits for it.
+    if (!Wifi::start()) {
         s_busy = false;
-        ui_message("Wi-Fi required", wifiStatusText());   // off, no network saved, or list invalid
+        ui_message("Wi-Fi required", Wifi::statusText());   // off, no network saved, or list invalid
         return;
     }
 
@@ -920,7 +794,7 @@ void Settings::checkForUpdates()
     esp_pthread_set_cfg(&def);                        // the LVGL task's later pthreads get defaults again
 
     if (rc != 0) {
-        releaseWifi();
+        Wifi::stop();
         s_busy = false;
         ui_message("Update check failed", "Could not start the update task (memory).");
         return;

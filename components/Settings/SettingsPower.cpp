@@ -20,6 +20,8 @@
 #include "bsp/esp-bsp.h"
 #include "screen.h"
 #include "UserButton.hpp"
+#include "Ble.hpp"
+#include "Wifi.hpp"
 #include "esp_attr.h"
 #include "esp_pm.h"
 #include "esp_sleep.h"
@@ -100,8 +102,7 @@ static uint32_t s_btn_presses = 0;
 static lv_indev_t *s_touch = nullptr;
 static bool s_touch_down = false;
 static std::atomic<int> s_clicks{0};                   // button task -> poll
-static int64_t s_pkey_press_us = 0;                    // 0 = power key up
-static int s_pkey_div = 0;
+static int64_t s_pkey_done_us = 0;                     // power key press already acted on
 
 static TaskHandle_t s_sleep_task = nullptr;
 static volatile bool s_stop = false;
@@ -112,7 +113,7 @@ static constexpr uint32_t POLL_MS = 50;
 // charging with "no sleep on charge".
 static bool sleep_locked()
 {
-    if (Settings::sleep_locked || s_screen_hold > 0 || Settings::wifiInUse() || Settings::isFirmwareBusy() ||
+    if (Settings::sleep_locked || s_screen_hold > 0 || Wifi::inUse() || Settings::isFirmwareBusy() ||
         Settings::isTimeSyncBusy()) {
         return true;
     }
@@ -162,8 +163,7 @@ bool Settings::pmuOpen()
     s_pmu.setPowerKeyPressOnTime(XPOWERS_POWERON_128MS);
     s_pmu.setPowerKeyPressOffTime(XPOWERS_POWEROFF_4S);
     s_pmu.setChargerConstantCurr(XPOWERS_AXP2101_CHG_CUR_400MA);
-    s_pmu.enableIRQ(XPOWERS_AXP2101_PKEY_NEGATIVE_IRQ | XPOWERS_AXP2101_PKEY_POSITIVE_IRQ);   // power key long press
-    s_pmu.clearIrqStatus();
+    // Power key IRQ flags: owned by UserButton (Button::POWER), not cleared here.
     s_pmu_ready = true;
     return true;
 }
@@ -587,7 +587,7 @@ static void enter_light_sleep()
     const auto &d = Settings::cfg.display;
     const bool held = s_awake_holds > 0;
     ESP_UTILS_LOGI("Enter LIGHT SLEEP (dim=%d btn_wake=%d ble=%d wifi=%d hold=%d)", (int)d.dim_screen,
-                   (int)d.user_button_wake_up, (int)Settings::bluetooth_running, (int)Settings::wifi_running, (int)held);
+                   (int)d.user_button_wake_up, (int)Ble::isRunning(), (int)Wifi::isRunning(), (int)held);
     s_state = PowerState::LIGHT_SLEEP;
 
     // Dimmed: the SH8601 keeps showing its frame RAM while the chip sleeps.
@@ -615,7 +615,7 @@ static void enter_light_sleep()
 
     Settings::batterySleepBegin();
     bool timed_out;
-    if (Settings::bluetooth_running || Settings::wifi_running || held) {
+    if (Ble::isRunning() || Wifi::isRunning() || held) {
         // BLE controller and Wi-Fi link do not survive a forced light sleep; a recording needs its I2S capture.
         timed_out = !wait_for_input(remain_ms);
         // No deep sleep while held: at most one light -> deep gap after the release.
@@ -690,18 +690,12 @@ static void on_click()
 static void power_key(int64_t now)
 {
     if (!s_pmu_ready) return;
-    if (++s_pkey_div >= 4) {                           // PMU IRQ status every 200 ms
-        s_pkey_div = 0;
-        s_pmu.getIrqStatus();
-        if (s_pmu.isPekeyNegativeIrq()) s_pkey_press_us = now;
-        if (s_pmu.isPekeyPositiveIrq()) s_pkey_press_us = 0;
-        s_pmu.clearIrqStatus();
-    }
+    const int64_t since = UserButton::pressedSinceUs(UserButton::Button::POWER);   // polled every 200 ms
     // The AXP2101's own 4 s power-off still works when this is blocked.
-    if (s_pkey_press_us != 0 && now - s_pkey_press_us >= Settings::POWERKEY_LONG_PRESS_US &&
+    if (since != 0 && since != s_pkey_done_us && now - since >= Settings::POWERKEY_LONG_PRESS_US &&
         !Settings::sleep_locked && s_screen_hold == 0 && !Settings::isFirmwareBusy()) {
         ESP_UTILS_LOGI("Power key long press -> deep sleep");
-        s_pkey_press_us = 0;
+        s_pkey_done_us = since;
         enter_deep_sleep();
     }
 }

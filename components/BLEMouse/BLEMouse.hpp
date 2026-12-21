@@ -35,7 +35,7 @@ public:
     bool resume() override;
     bool close()  override;
 
-    static void onConnectionChanged(bool connected);
+    static void onConnectionChanged(bool connected, void *arg);   // Ble listener
 
 protected:
     BLEMouse(bool use_status_bar, bool use_navigation_bar);

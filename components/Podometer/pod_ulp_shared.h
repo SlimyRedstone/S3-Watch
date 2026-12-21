@@ -48,7 +48,6 @@
  */
 #define POD_ACC_SHIFT 4
 #define POD_ONE_G			256 /* 4096 >> 4 */
-#define POD_LSB_PER_G 4096.0f
 
 /* Baseline low-pass shift. At POD_ULP_PERIOD_US this is roughly a 1 s
  * time constant, matching the foreground detector. */

@@ -1198,6 +1198,101 @@ Log: `Init static rx buffer size: 2212`, `malloc buffer fail`, `Expected to init
 - `CMakeLists.txt`: `REQUIRES driver Settings json esp_http_client` (Settings.hpp, cJSON, HTTP client).
 - Not built. ESP toolchain compile OK: `TVRemote.cpp` (with the include paths the next CMake run adds).
 
+### Shared service components: `Config`, `Wifi`, `Ble`, `EspNow` (new); `UserButton` power key
+
+Any app uses these without the Settings app. A method missing for an app is added to its component, never
+reimplemented in the app. Static classes in `esp_brookesia::apps`. Inside an App member, write `apps::Config`
+(Brookesia's `App::Config` hides the name).
+
+- `Config` (`json fatfs` + BSP): `getConfig(path, &err, max_len)` (errno / `EINVAL` not JSON), `setConfig(path, json)`
+  (pretty-printed, creates a missing folder), `getValueFromKey`, `getValueFromArray`, `getIndexFromArray`,
+  `getBool` / `getInt` (Settings' old `json_bool` / `json_int`). SD card: `mountSdCard(hook)` (once; Settings runs it
+  at boot with its sync as the hook), `isSdMounted`, `waitSdCard` (was `Settings::waitSdCard`), `sdRelativePath`.
+- `Wifi` (was `SettingsWifi.cpp`, deleted): `start` / `stop` (was `requestWifi` / `releaseWifi`), `wait`, `status`,
+  `statusText` (texts unchanged), `getIp`, `getNetworkName` (SSID), `getNetworkUserName` (hostname), `rssi`,
+  `inUse`, `isRunning`. Settings feeds it: `configure(enabled, disabled_on_boot)`, `setNetworks`, `setHostname`.
+  HTTP(S): `sendGetRequest` / `sendPostRequest` (body of a 2xx answer, `HttpResult {status, length, truncated,
+  error}`, free with `freeText`), `downloadFile(url, path, expected_size, progress)` (through `.part`),
+  `makeGetParams` / `makePostParams` (JSON object -> URL-encoded `k=v&...`). Radio without a connection, counted:
+  `startRadio` / `stopRadio` (ESP-NOW). `radioLock` / `radioUnlock` moved here.
+- `Ble` (NimBLE, was in `BLEMouse.cpp`): `start` / `stop` / `startInBackground`, `isRunning`, `isConnected`,
+  `notify`, `addListener` / `removeListener` (connection). Apps register GATT tables with `addServices` and the
+  advertised UUID / appearance with `setAdvertising` before the start. New Battery Service (0x180F, level 0x2A19,
+  read + notify): `sendBatteryLevel`, fed by Settings' status timer. Registered after the app services: HID handles
+  unchanged.
+- `EspNow`: `start` / `stop` (counted, radio through `Wifi::startRadio`), `sendBytes(mac or nullptr = broadcast)`,
+  `addListener` / `removeListener` (receive). `setEnabled` = Settings > "Enable ESP-Now".
+- `UserButton`: second button, `Button::POWER` (AXP2101 PWRON). Its IRQ line reaches no GPIO: press / release
+  flags (INTSTS2 bits 1 / 0) polled every 200 ms over I2C from boot, INTEN2 bits enabled at the first poll, stale
+  flags dropped. Every method takes the button last (`Button::BOOT` by default: old calls unchanged). Hold
+  1.5 s. `suspend` / `resume` act on BOOT only.
+- Apps moved to them: Settings (switches, status bar Wi-Fi / Bluetooth icons, SD sync, NTP, firmware check and
+  download), SettingsPower (power key = `UserButton::pressedSinceUs(Button::POWER)`, same guards and 1.5 s),
+  BLEMouse (HID tables + pad only), TV Remote (`Config` + `Wifi`, params built with `makeGetParams`), Sonometer
+  (`Config`), `main/wallpaper.cpp` (`Config::waitSdCard`). RemoteNow untouched (sends nothing yet).
+
+Behaviour changes:
+- Bluetooth switch works without BLE Mouse (advertises with no HID). Before: refused.
+- `nimble_port_init()` result checked: a failed init reports "could not start" instead of going on.
+- Battery Service visible to centrals; a bonded host may need to pair again to see it.
+- "Enable ESP-Now" now gates `EspNow::start()`.
+- `pmuOpen()` no longer enables / clears the PMU IRQs: `UserButton` owns the power-key flags (else a cleared
+  release could leave the key "held" and trigger deep sleep).
+- Texts: download size mismatch now "The server sends N bytes, M expected."; TV Remote requests send
+  User-Agent "S3-Watch"; Sonometer save failure log gives the errno.
+- `CMakeLists.txt`: Settings drops `esp_wifi esp_event esp_http_client esp-tls`, adds `Config Wifi Ble EspNow`
+  (private); BLEMouse `Ble` instead of `nvs_flash`; TV Remote `Config Wifi` instead of `Settings
+  esp_http_client`; Sonometer and `main` add `Config`. New `idf_component.yml` in Config and UserButton (BSP):
+  the component manager may refresh `dependencies.lock`.
+- Not built. ESP toolchain compile OK (`-fsyntax-only -Wall -Wextra`): the 5 components, `Settings*.cpp`,
+  `BLEMouse.cpp`, `BLEMultiMedia.cpp`, `TVRemote.cpp`, `Sonometer.cpp`, `ClockApp.cpp`, `main/*.cpp`.
+
+### Shared service component: `Imu` (new); clang-format config
+
+- `Imu` (QMI8658 on the BSP I2C bus, 400 kHz, mutex): `start` / `stop` (counted; first start = accel +-8g
+  250 Hz, gyro off; last stop = both sensors off), `isRunning`, `setAccel(range, odr)`, `setGyro(enabled, range,
+  odr)`, `readAccel` (g), `readGyro` (dps), `readTemperature` (degrees C), `enablePedometer` (on-chip step
+  detector on INT1). Same register values as the old Podometer driver.
+- Podometer moved to it: its QMI8658 code (`qmi_*`, register macros) removed; calls `Imu::start` +
+  `setAccel(G8, HZ_250)` (the ULP reads raw counts at +-8g), `readAccel` in the 50 Hz task, `enablePedometer` in
+  the INT fallback (`POD_ULP_MODE_INT`). Never stops the IMU: the ULP needs the accelerometer on in deep sleep.
+  `POD_LSB_PER_G` removed from `pod_ulp_shared.h` (unused). `CMakeLists.txt`: Podometer adds `Imu`.
+- Fix: an IMU that answered the wrong WHO_AM_I was reported OK on the second init; the task now exits with
+  "IMU init failed". Log tag of "QMI8658 OK" is now `Imu`.
+- `.clang-format` (repo root) and `.clang-format-ignore` (`ui/` folders, `managed_components/`). The ignore file
+  is honoured when files are named on the command line; clang-format 18 still formats stdin
+  (`--assume-filename`, used by editors).
+- Not built. ESP toolchain compile OK (`-fsyntax-only -Wall -Wextra`): `Imu.cpp`, `Podometer.cpp`.
+
+### `update_eez.py` (all apps): struct names prefixed, members never (fix)
+
+- Build error in FileExplorer `ui/screens.c`: `'FileExplorer_row_t' has no member named 'kind'`. An older script had
+  prefixed the member everywhere (`char FileExplorer_kind;`, `x->FileExplorer_kind`); the previous fix restored the
+  uses (`x->kind`) but not the declaration inside the struct.
+- Names declared inside a `struct` / `union` body are never prefixed (any declarator: pointers, arrays, bitfields,
+  function pointers, nested structs, `a, b`); prefixed ones are restored (`char FileExplorer_kind;` -> `char kind;`).
+- Struct / union names are now prefixed: typedef names and tags not starting with `_`. On the next configure:
+  `objects_t`, `ext_img_desc_t`, `ext_font_desc_t` -> `<App>_...` in every app, Sonometer's `screen_main_state_t`
+  too. None of them is used outside `ui/`.
+- Files keep their line endings (CRLF files were rewritten LF when changed).
+- Same file in the 10 apps, only `APP_NAME` differs. Tested on copies of every app's `ui/` and on the HEAD (broken)
+  FileExplorer `screens.c`: member restored, second run = no change. ESP toolchain compile OK on the rewritten
+  FileExplorer / Sonometer / Calculator `screens.c` and Podometer `images.c`.
+
+### TV Remote: channel "-" key (fix, `TVRemote.cpp`)
+
+- Log `No action for button "` + newline: the channels map is now `"+", "\n", "\n", "-"` (empty middle row).
+  LVGL 9.2 `lv_buttonmatrix_get_button_text()` skips a single `"\n"` per button, so "-" read as `"\n"`.
+- `button_text()` walks the map itself, every `"\n"` skipped. `ui/` untouched.
+
+### TV Remote: Menu / Back buttons (fix, `TVRemote.cpp`)
+
+- Menu / Back (y 144-194) sent nothing: `center_container` (y 123-536, 413 px tall in the 346 px
+  `middle_container`, centered) is created after them, is clickable by default and took every touch below y 156.
+  Only their top 12 px worked.
+- `let_touches_through()`: after `TVRemote_ui_init()`, every plain `lv_obj` container under the screen loses
+  `LV_OBJ_FLAG_CLICKABLE` (none has an action). Buttons, matrices and the screen unchanged. `ui/` untouched.
+
 ## 5. What to do now
 
 1. `idf.py build` (full build, link untested by me).

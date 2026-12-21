@@ -2,12 +2,14 @@
 
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
-#include "Settings.hpp"
+#include "Config.hpp"
+#include "Wifi.hpp"
 
 #ifdef ESP_UTILS_LOG_TAG
 	#undef ESP_UTILS_LOG_TAG
@@ -15,7 +17,6 @@
 #define ESP_UTILS_LOG_TAG "TVRemote"
 #include "bsp/esp-bsp.h"
 #include "cJSON.h"
-#include "esp_http_client.h"
 #include "esp_lib_utils.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -34,7 +35,8 @@ extern "C" {
 
 LV_IMG_DECLARE(remote_icon);
 
-using esp_brookesia::apps::Settings;
+using esp_brookesia::apps::Config;
+using esp_brookesia::apps::Wifi;
 
 namespace {
 
@@ -49,6 +51,7 @@ namespace {
 	constexpr int DELAY_MAX_MS				= 10000;
 
 	constexpr uint32_t HTTP_TIMEOUT_MS = 2000;
+	constexpr size_t HTTP_ANSWER_MAX	 = 64;	// answer read, then dropped
 	constexpr uint32_t UI_TICK_MS
 			= 200;	// Wi-Fi state -> disabled_state, EEZ tick
 	constexpr UBaseType_t QUEUE_LEN = 8;		 // presses waiting for their request
@@ -98,14 +101,14 @@ namespace {
 	bool s_disabled				 = true;			// EEZ disabled_state
 	bool s_config_ok			 = false;			// CONFIG_PATH read
 	bool s_active					 = false;			// config read and sender task running
-	bool s_wifi_held			 = false;			// one requestWifi() to release
+	bool s_wifi_held			 = false;			// one Wifi::start() to stop
 	uint16_t s_held_key		 = KEY_NONE;	// pressed, repeatable
 	lv_timer_t *s_ui_timer = nullptr;
 
 	// Shared with the sender task
 	portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 	char s_url_base[HOST_MAX + 64]
-			= "";													// under s_lock, the key number is appended
+			= "";													// under s_lock, the parameters are appended
 	TaskHandle_t s_task		= nullptr;	// under s_lock
 	bool s_task_stop			= false;		// under s_lock
 	QueueHandle_t s_queue = nullptr;
@@ -129,7 +132,7 @@ namespace {
 
 	// Missing key: def. Wrong type or out of range: def + warning.
 	int json_int(cJSON *j, const char *key, int def, int min, int max) {
-		cJSON *v = cJSON_GetObjectItem(j, key);
+		cJSON *v = Config::getValueFromKey(j, key);
 		if (v == nullptr) return def;
 		if (!cJSON_IsNumber(v) || v->valuedouble < min || v->valuedouble > max) {
 			ESP_UTILS_LOGW(
@@ -142,30 +145,24 @@ namespace {
 
 	// CONFIG_PATH -> URL base and repeat delay. false: the buttons stay disabled.
 	bool config_load() {
-		if (!Settings::waitSdCard()) {
+		if (!Config::waitSdCard()) {
 			ESP_UTILS_LOGW("No SD card: %s not read", CONFIG_PATH);
 			return false;
 		}
-		FILE *f = fopen(CONFIG_PATH, "r");
-		if (f == nullptr) {
-			ESP_UTILS_LOGW("%s not found", CONFIG_PATH);
-			return false;
-		}
-		char *buf = (char *)calloc(1, CONFIG_FILE_MAX);
-		if (buf == nullptr) {
-			fclose(f);
-			return false;
-		}
-		const size_t n = fread(buf, 1, CONFIG_FILE_MAX - 1, f);
-		fclose(f);
-		cJSON *j = (n > 0) ? cJSON_Parse(buf) : nullptr;
-		free(buf);
+		int err	 = 0;
+		cJSON *j = Config::getConfig(CONFIG_PATH, &err, CONFIG_FILE_MAX);
 		if (j == nullptr) {
-			ESP_UTILS_LOGE("%s is not valid JSON", CONFIG_PATH);
+			if (err == ENOENT) {
+				ESP_UTILS_LOGW("%s not found", CONFIG_PATH);
+			} else if (err == EINVAL) {
+				ESP_UTILS_LOGE("%s is not valid JSON", CONFIG_PATH);
+			} else {
+				ESP_UTILS_LOGE("%s not read (errno %d)", CONFIG_PATH, err);
+			}
 			return false;
 		}
 
-		cJSON *ip			= cJSON_GetObjectItem(j, "ip_address");
+		cJSON *ip			= Config::getValueFromKey(j, "ip_address");
 		const bool ok = cJSON_IsString(ip) && host_valid(ip->valuestring);
 		if (ok) {
 			const int port	= json_int(j, "port", DEFAULT_PORT, 1, 65535);
@@ -174,8 +171,7 @@ namespace {
 					DELAY_MAX_MS);
 			char base[sizeof(s_url_base)];
 			snprintf(
-					base, sizeof(base),
-					"http://%s:%d/remoteControl/cmd?operation=01&mode=1&key=",
+					base, sizeof(base), "http://%s:%d/remoteControl/cmd?",
 					ip->valuestring, port);
 			taskENTER_CRITICAL(&s_lock);
 			memcpy(s_url_base, base, sizeof(base));
@@ -195,28 +191,34 @@ namespace {
 	// Sender task: the HTTP requests, off the LVGL task
 	// ---------------------------------------------------------------------------
 	void send_key(uint16_t key) {
-		char url[sizeof(s_url_base) + 8];
+		// operation=01&mode=1&key=<key>
+		cJSON *params			= cJSON_CreateObject();
+		const char *query = nullptr;
+		if (params != nullptr
+				&& cJSON_AddStringToObject(params, "operation", "01") != nullptr
+				&& cJSON_AddNumberToObject(params, "mode", 0) != nullptr
+				&& cJSON_AddNumberToObject(params, "key", key) != nullptr) {
+			query = Wifi::makeGetParams(params);
+		}
+		cJSON_Delete(params);
+		if (query == nullptr) {
+			ESP_UTILS_LOGE("Key %u: out of memory", (unsigned)key);
+			return;
+		}
+		char url[sizeof(s_url_base) + 48];
 		taskENTER_CRITICAL(&s_lock);
 		memcpy(url, s_url_base, sizeof(s_url_base));
 		taskEXIT_CRITICAL(&s_lock);
-		const size_t len = strlen(url);
-		snprintf(url + len, sizeof(url) - len, "%u", (unsigned)key);
+		strlcat(url, query, sizeof(url));
+		Wifi::freeText(query);
 
-		esp_http_client_config_t c			= {};
-		c.url														= url;
-		c.timeout_ms										= HTTP_TIMEOUT_MS;
-		esp_http_client_handle_t client = esp_http_client_init(&c);
-		if (client == nullptr) {
-			ESP_UTILS_LOGE("Key %u: HTTP client init failed", (unsigned)key);
-			return;
-		}
-		const esp_err_t err = esp_http_client_perform(client);
-		const int status		= esp_http_client_get_status_code(client);
-		esp_http_client_cleanup(client);
-		if (err != ESP_OK) {
-			ESP_UTILS_LOGW("Key %u: %s", (unsigned)key, esp_err_to_name(err));
-		} else if (status != 200) {
-			ESP_UTILS_LOGW("Key %u: HTTP %d", (unsigned)key, status);
+		Wifi::HttpResult r = {};
+		Wifi::freeText(
+				Wifi::sendGetRequest(url, &r, HTTP_ANSWER_MAX, HTTP_TIMEOUT_MS));
+		if (r.status < 0) {
+			ESP_UTILS_LOGW("Key %u: %s", (unsigned)key, r.error);
+		} else if (r.status != 200) {
+			ESP_UTILS_LOGW("Key %u: HTTP %d", (unsigned)key, r.status);
 		}
 	}
 
@@ -303,6 +305,17 @@ namespace {
 		return KEY_NONE;
 	}
 
+	// lv_buttonmatrix_get_button_text() skips one "\n" only: wrong after an empty
+	// row.
+	const char *button_text(const lv_obj_t *matrix, uint32_t id) {
+		const char *const *map = lv_buttonmatrix_get_map(matrix);
+		for (uint32_t i = 0, n = 0;
+				 map != nullptr && map[i] != nullptr && map[i][0] != '\0'; i++) {
+			if (strcmp(map[i], "\n") != 0 && n++ == id) return map[i];
+		}
+		return nullptr;
+	}
+
 	uint16_t matrix_key(intptr_t arg, const char *text) {
 		if (text == nullptr) return KEY_NONE;
 		switch (arg) {
@@ -358,20 +371,31 @@ namespace {
 		}
 	}
 
+	// Layout containers: clickable, they take the touches of the buttons they
+	// overlap (center_container over Menu / Back).
+	void let_touches_through(lv_obj_t *parent) {
+		const uint32_t n = lv_obj_get_child_count(parent);
+		for (uint32_t i = 0; i < n; i++) {
+			lv_obj_t *child = lv_obj_get_child(parent, (int32_t)i);
+			if (!lv_obj_check_type(child, &lv_obj_class)) continue;
+			lv_obj_remove_flag(child, LV_OBJ_FLAG_CLICKABLE);
+			let_touches_through(child);
+		}
+	}
+
 	// Buttons enabled only with a config, the sender task and a Wi-Fi connection.
 	void ui_timer_cb(lv_timer_t *) {
 		if (s_wifi_held) {
-			const Settings::WifiStatus st = Settings::wifiStatus();
-			if (st == Settings::WifiStatus::FAILED
-					|| st == Settings::WifiStatus::DISABLED) {
+			const Wifi::Status st = Wifi::status();
+			if (st == Wifi::Status::FAILED || st == Wifi::Status::DISABLED) {
 				// Radio off: request dropped so the watch may sleep. Resume / reopen
 				// tries again.
-				ESP_UTILS_LOGW("Wi-Fi: %s", Settings::wifiStatusText());
-				Settings::releaseWifi();
+				ESP_UTILS_LOGW("Wi-Fi: %s", Wifi::statusText());
+				Wifi::stop();
 				s_wifi_held = false;
 			}
 		}
-		const bool ready = s_active && s_wifi_held && Settings::isWifiConnected();
+		const bool ready = s_active && s_wifi_held && Wifi::isConnected();
 		if (!ready) stop_hold();
 		s_disabled = !ready;
 		TVRemote_ui_tick();
@@ -382,9 +406,9 @@ namespace {
 		if (!s_config_ok) return;
 		s_active = sender_start();
 		if (!s_active || s_wifi_held) return;
-		s_wifi_held = Settings::requestWifi();
+		s_wifi_held = Wifi::start();
 		if (!s_wifi_held)
-			ESP_UTILS_LOGW("Wi-Fi unavailable: %s", Settings::wifiStatusText());
+			ESP_UTILS_LOGW("Wi-Fi unavailable: %s", Wifi::statusText());
 	}
 
 	// pause() / close(): buttons disabled, Wi-Fi released (a held request keeps
@@ -394,7 +418,7 @@ namespace {
 		sender_stop();
 		s_active = false;
 		if (s_wifi_held) {
-			Settings::releaseWifi();
+			Wifi::stop();
 			s_wifi_held = false;
 		}
 		s_disabled = true;
@@ -433,7 +457,7 @@ extern "C" void action_matrix_handler(lv_event_t *e) {
 	lv_obj_t *matrix	= lv_event_get_target_obj(e);
 	const uint32_t id = lv_buttonmatrix_get_selected_button(matrix);
 	if (id == LV_BUTTONMATRIX_BUTTON_NONE) return;
-	const char *text	 = lv_buttonmatrix_get_button_text(matrix, id);
+	const char *text	 = button_text(matrix, id);
 	const uint16_t key = matrix_key((intptr_t)lv_event_get_user_data(e), text);
 	if (key == KEY_NONE) {
 		ESP_UTILS_LOGW(
@@ -491,6 +515,7 @@ namespace esp_brookesia::apps {
 				TVRemote_objects.volume_matrix, volume_label_font_cb,
 				LV_EVENT_DRAW_TASK_ADDED, nullptr);
 		hook_hold_events();
+		let_touches_through(TVRemote_objects.main);
 
 		s_config_ok = config_load();
 		remote_start();

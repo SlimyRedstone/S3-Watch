@@ -83,6 +83,12 @@ a custom OTA partition table (`partitions.csv`).
 main/            app_main, boot sequence, stylesheet
 components/      one folder per app, plus shared libraries
   */ui/          LVGL UI generated from EEZ Studio projects
+  Config/        JSON config files, SD card mount wait
+  Wifi/          Wi-Fi station, HTTP(S) requests and downloads
+  Ble/           NimBLE stack, GATT services, Battery Service
+  EspNow/        ESP-NOW send / receive
+  Imu/           QMI8658 accelerometer / gyroscope / temperature
+  UserButton/    BOOT button and power key (press sequences, hold)
   Podometer/ulp/ ULP RISC-V firmware for deep-sleep step counting
   bsp_extra/     audio codec, I2S and player helpers on top of the BSP
   XPowersLib/    AXP2101 PMU driver

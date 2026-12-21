@@ -16,7 +16,7 @@ objects_t TVRemote_objects;
 // Event handlers
 //
 
-lv_obj_t *tick_value_change_obj;
+lv_obj_t *TVRemote_tick_value_change_obj;
 
 //
 // Screens
@@ -250,7 +250,7 @@ void TVRemote_create_screen_main() {
                                         "empty",
                                         NULL,
                                     };
-                                    static lv_buttonmatrix_ctrl_t ctrl_map[9] = {
+                                    static lv_buttonmatrix_ctrl_t TVRemote_ctrl_map[9] = {
                                         1 | LV_BUTTONMATRIX_CTRL_HIDDEN,
                                         1,
                                         1 | LV_BUTTONMATRIX_CTRL_HIDDEN,
@@ -262,7 +262,7 @@ void TVRemote_create_screen_main() {
                                         1 | LV_BUTTONMATRIX_CTRL_HIDDEN,
                                     };
                                     lv_buttonmatrix_set_map(obj, map);
-                                    lv_buttonmatrix_set_ctrl_map(obj, ctrl_map);
+                                    lv_buttonmatrix_set_ctrl_map(obj, TVRemote_ctrl_map);
                                     lv_obj_add_event_cb(obj, action_matrix_handler, LV_EVENT_PRESSED, (void *)1);
                                     TVRemote_add_style_matrix_styling(obj);
                                     lv_obj_set_style_text_align(obj, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
@@ -315,13 +315,13 @@ void TVRemote_create_screen_main() {
                                         "-",
                                         NULL,
                                     };
-                                    static lv_buttonmatrix_ctrl_t ctrl_map[3] = {
+                                    static lv_buttonmatrix_ctrl_t TVRemote_ctrl_map[3] = {
                                         1,
                                         1 | LV_BUTTONMATRIX_CTRL_CUSTOM_1,
                                         1,
                                     };
                                     lv_buttonmatrix_set_map(obj, map);
-                                    lv_buttonmatrix_set_ctrl_map(obj, ctrl_map);
+                                    lv_buttonmatrix_set_ctrl_map(obj, TVRemote_ctrl_map);
                                     lv_obj_add_event_cb(obj, action_matrix_handler, LV_EVENT_PRESSED, (void *)2);
                                     lv_obj_add_event_cb(obj, action_matrix_handler, LV_EVENT_LONG_PRESSED_REPEAT, (void *)2);
                                     TVRemote_add_style_matrix_styling(obj);
@@ -346,78 +346,78 @@ void TVRemote_tick_screen_main() {
         bool new_val = get_var_disabled_state();
         bool cur_val = lv_obj_has_state(TVRemote_objects.power_button, LV_STATE_DISABLED);
         if (new_val != cur_val) {
-            tick_value_change_obj = TVRemote_objects.power_button;
+            TVRemote_tick_value_change_obj = TVRemote_objects.power_button;
             if (new_val) {
                 lv_obj_add_state(TVRemote_objects.power_button, LV_STATE_DISABLED);
             } else {
                 lv_obj_remove_state(TVRemote_objects.power_button, LV_STATE_DISABLED);
             }
-            tick_value_change_obj = NULL;
+            TVRemote_tick_value_change_obj = NULL;
         }
     }
     {
         bool new_val = get_var_disabled_state();
         bool cur_val = lv_obj_has_state(TVRemote_objects.menu_button, LV_STATE_DISABLED);
         if (new_val != cur_val) {
-            tick_value_change_obj = TVRemote_objects.menu_button;
+            TVRemote_tick_value_change_obj = TVRemote_objects.menu_button;
             if (new_val) {
                 lv_obj_add_state(TVRemote_objects.menu_button, LV_STATE_DISABLED);
             } else {
                 lv_obj_remove_state(TVRemote_objects.menu_button, LV_STATE_DISABLED);
             }
-            tick_value_change_obj = NULL;
+            TVRemote_tick_value_change_obj = NULL;
         }
     }
     {
         bool new_val = get_var_disabled_state();
         bool cur_val = lv_obj_has_state(TVRemote_objects.back_button, LV_STATE_DISABLED);
         if (new_val != cur_val) {
-            tick_value_change_obj = TVRemote_objects.back_button;
+            TVRemote_tick_value_change_obj = TVRemote_objects.back_button;
             if (new_val) {
                 lv_obj_add_state(TVRemote_objects.back_button, LV_STATE_DISABLED);
             } else {
                 lv_obj_remove_state(TVRemote_objects.back_button, LV_STATE_DISABLED);
             }
-            tick_value_change_obj = NULL;
+            TVRemote_tick_value_change_obj = NULL;
         }
     }
     {
         bool new_val = get_var_disabled_state();
         bool cur_val = lv_obj_has_state(TVRemote_objects.channels_matrix, LV_STATE_DISABLED);
         if (new_val != cur_val) {
-            tick_value_change_obj = TVRemote_objects.channels_matrix;
+            TVRemote_tick_value_change_obj = TVRemote_objects.channels_matrix;
             if (new_val) {
                 lv_obj_add_state(TVRemote_objects.channels_matrix, LV_STATE_DISABLED);
             } else {
                 lv_obj_remove_state(TVRemote_objects.channels_matrix, LV_STATE_DISABLED);
             }
-            tick_value_change_obj = NULL;
+            TVRemote_tick_value_change_obj = NULL;
         }
     }
     {
         bool new_val = get_var_disabled_state();
         bool cur_val = lv_obj_has_state(TVRemote_objects.obj1, LV_STATE_DISABLED);
         if (new_val != cur_val) {
-            tick_value_change_obj = TVRemote_objects.obj1;
+            TVRemote_tick_value_change_obj = TVRemote_objects.obj1;
             if (new_val) {
                 lv_obj_add_state(TVRemote_objects.obj1, LV_STATE_DISABLED);
             } else {
                 lv_obj_remove_state(TVRemote_objects.obj1, LV_STATE_DISABLED);
             }
-            tick_value_change_obj = NULL;
+            TVRemote_tick_value_change_obj = NULL;
         }
     }
     {
         bool new_val = get_var_disabled_state();
         bool cur_val = lv_obj_has_state(TVRemote_objects.volume_matrix, LV_STATE_DISABLED);
         if (new_val != cur_val) {
-            tick_value_change_obj = TVRemote_objects.volume_matrix;
+            TVRemote_tick_value_change_obj = TVRemote_objects.volume_matrix;
             if (new_val) {
                 lv_obj_add_state(TVRemote_objects.volume_matrix, LV_STATE_DISABLED);
             } else {
                 lv_obj_remove_state(TVRemote_objects.volume_matrix, LV_STATE_DISABLED);
             }
-            tick_value_change_obj = NULL;
+            TVRemote_tick_value_change_obj = NULL;
         }
     }
 }

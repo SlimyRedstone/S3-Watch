@@ -17,7 +17,7 @@
  *   1. create_confirm_prompt() (Yes / No). Yes starts a worker pthread (stack
  *      in PSRAM: no flash access; the RTC I2C buffers are static, never on
  *      that stack);
- *   2. requestWifi(), wait for the connection;
+ *   2. Wifi::start(), wait for the connection;
  *   3. SNTP (esp_netif_sntp) to settings.time.ntp_server: it sets the system
  *      time itself; up to NTP_TIMEOUT_MS;
  *   4. Wi-Fi released, RTC written (UTC) at the start of the next second;
@@ -26,6 +26,7 @@
  */
 #include "Settings.hpp"
 #include "SettingsDialog.hpp"
+#include "Wifi.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -154,15 +155,15 @@ void run_time_sync()
     char err[128] = {0};
     char text[320];
 
-    if (!Settings::requestWifi()) {
-        dialog::message("Wi-Fi required", Settings::wifiStatusText());   // off, no network saved, or list invalid
+    if (!Wifi::start()) {
+        dialog::message("Wi-Fi required", Wifi::statusText());   // off, no network saved, or list invalid
         return;
     }
-    if (!Settings::isWifiConnected()) {
+    if (!Wifi::isConnected()) {
         dialog::show("Update time", "Connecting to Wi-Fi...", dialog::BOX_CLOSE);
-        if (!Settings::waitWifi()) {
-            Settings::releaseWifi();
-            dialog::message("Wi-Fi not connected", Settings::wifiStatusText());
+        if (!Wifi::wait()) {
+            Wifi::stop();
+            dialog::message("Wi-Fi not connected", Wifi::statusText());
             return;
         }
     }
@@ -176,7 +177,7 @@ void run_time_sync()
     struct timeval t1;
     gettimeofday(&t1, nullptr);
     const int64_t m1 = esp_timer_get_time();
-    Settings::releaseWifi();
+    Wifi::stop();
     if (!synced) {
         dialog::message("Time update failed", err);
         return;

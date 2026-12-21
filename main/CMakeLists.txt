@@ -33,6 +33,7 @@ idf_component_register(
         brookesia_core
         Screen
         UserButton
+        Config          # wallpaper: SD card mount wait
         ClockApp
         Settings
         BLEMouse

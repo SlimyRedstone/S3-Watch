@@ -31,7 +31,7 @@ lv_obj_t *FileExplorer_tick_value_change_obj;
 #define FE_TOP              50              // status bar height (main/dark/status_bar_data.hpp: 10 % of 502)
 #define FE_SCREEN_W         410
 #define FE_SCREEN_H         502
-#define FE_KIND_DIR         '0'             // lv_file_explorer FileExplorer_kind column: '0' folder, '1'..'4' files
+#define FE_KIND_DIR         '0'             // lv_file_explorer kind column: '0' folder, '1'..'4' files
 #define FE_KIND_EMPTY       '9'             // placeholder row: lv_table cannot have 0 rows
 #define FE_NAME_OFS         5               // cell text = symbol (3 bytes) + 2 spaces + name
 #define FE_RETRY_MS         1000
@@ -70,7 +70,7 @@ static bool        FileExplorer_closing;      // viewer lifted away, deleted whe
 
 typedef struct {
     char *text;
-    char FileExplorer_kind;
+    char kind;
 } FileExplorer_row_t;
 
 static bool FileExplorer_has_ext(const char *name, const char *ext) {
@@ -87,8 +87,8 @@ static bool FileExplorer_is_picture(const char *name) {
 static int FileExplorer_row_cmp(const void *a, const void *b) {
     const FileExplorer_row_t *x = a;
     const FileExplorer_row_t *y = b;
-    const bool xd = (x->FileExplorer_kind == FE_KIND_DIR);
-    const bool yd = (y->FileExplorer_kind == FE_KIND_DIR);
+    const bool xd = (x->kind == FE_KIND_DIR);
+    const bool yd = (y->kind == FE_KIND_DIR);
     if (xd != yd) return xd ? -1 : 1;
     return strcasecmp(x->text + FE_NAME_OFS, y->text + FE_NAME_OFS);
 }
@@ -103,7 +103,7 @@ static void FileExplorer_tidy(lv_obj_t *table, bool root) {
     bool up = false;
     for (uint32_t r = 0; r < n; r++) {
         const char *text = lv_table_get_cell_value(table, r, 0);
-        const char FileExplorer_kind = lv_table_get_cell_value(table, r, 1)[0];
+        const char kind = lv_table_get_cell_value(table, r, 1)[0];
         if (strlen(text) <= FE_NAME_OFS) continue;
         const char *name = text + FE_NAME_OFS;
         if (strcmp(name, ".") == 0) continue;
@@ -111,14 +111,14 @@ static void FileExplorer_tidy(lv_obj_t *table, bool root) {
             up = !root;
             continue;
         }
-        if (FileExplorer_kind != FE_KIND_DIR && FileExplorer_has_ext(name, ".json")) continue;
+        if (kind != FE_KIND_DIR && FileExplorer_has_ext(name, ".json")) continue;
         char *copy = lv_strdup(text);
         if (copy == NULL) continue;
-        if (FileExplorer_kind != FE_KIND_DIR && FileExplorer_is_picture(name)) {
+        if (kind != FE_KIND_DIR && FileExplorer_is_picture(name)) {
             memcpy(copy, LV_SYMBOL_IMAGE, sizeof(LV_SYMBOL_IMAGE) - 1);   // .jpeg had the plain file icon
         }
         rows[count].text = copy;
-        rows[count].FileExplorer_kind = FileExplorer_kind;
+        rows[count].kind = kind;
         count++;
     }
     qsort(rows, count, sizeof(*rows), FileExplorer_row_cmp);
@@ -129,16 +129,16 @@ static void FileExplorer_tidy(lv_obj_t *table, bool root) {
         lv_table_set_cell_value(table, r++, 1, "0");
     }
     for (uint32_t i = 0; i < count; i++) {
-        const char FileExplorer_kind[2] = { rows[i].FileExplorer_kind, '\0' };
+        const char kind[2] = { rows[i].kind, '\0' };
         lv_table_set_cell_value(table, r, 0, rows[i].text);
-        lv_table_set_cell_value(table, r++, 1, FileExplorer_kind);
+        lv_table_set_cell_value(table, r++, 1, kind);
         lv_free(rows[i].text);
     }
     lv_free(rows);
     if (r == 0) {
-        const char FileExplorer_kind[2] = { FE_KIND_EMPTY, '\0' };
+        const char kind[2] = { FE_KIND_EMPTY, '\0' };
         lv_table_set_cell_value(table, r, 0, LV_SYMBOL_SD_CARD "  Empty");
-        lv_table_set_cell_value(table, r++, 1, FileExplorer_kind);
+        lv_table_set_cell_value(table, r++, 1, kind);
     }
     lv_table_set_row_count(table, r);
 }
@@ -568,8 +568,8 @@ static void FileExplorer_table_event(lv_event_t *e) {
     lv_table_get_selected_cell(table, &row, &col);
     if (row == LV_TABLE_CELL_NONE) return;
     const char *text = lv_table_get_cell_value(table, row, 0);
-    const char FileExplorer_kind = lv_table_get_cell_value(table, row, 1)[0];
-    if (strlen(text) <= FE_NAME_OFS || FileExplorer_kind == FE_KIND_EMPTY) return;
+    const char kind = lv_table_get_cell_value(table, row, 1)[0];
+    if (strlen(text) <= FE_NAME_OFS || kind == FE_KIND_EMPTY) return;
     const char *name = text + FE_NAME_OFS;
     if (strcmp(name, "..") == 0) {
         FileExplorer_up();
@@ -580,7 +580,7 @@ static void FileExplorer_table_event(lv_event_t *e) {
         LV_LOG_WARN("Path too long: %s/%s", FileExplorer_path, name);
         return;
     }
-    if (FileExplorer_kind == FE_KIND_DIR) {
+    if (kind == FE_KIND_DIR) {
         FileExplorer_open(path);
     } else {
         FileExplorer_show_file(path, name, row);

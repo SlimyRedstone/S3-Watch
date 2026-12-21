@@ -1,5 +1,6 @@
 #include "Podometer.hpp"
 
+#include "Imu.hpp"
 #include "Settings.hpp"
 
 #ifdef ESP_UTILS_LOG_TAG
@@ -15,9 +16,7 @@
 #include <cstring>
 #include <ctime>
 
-#include "bsp/esp-bsp.h"
 #include "driver/gpio.h"
-#include "driver/i2c_master.h"
 #include "driver/rtc_io.h"
 #include "esp_lib_utils.h"
 #include "esp_rom_sys.h"
@@ -43,25 +42,7 @@ extern "C" {
 LV_IMG_DECLARE(podometer_icon);
 }
 
-// ---- QMI8658C registers ----
-#define QMI_ADDR		 POD_QMI_ADDR
-#define QMI_WHO_AM_I 0x00
-#define QMI_CTRL1		 0x02
-#define QMI_CTRL2		 0x03
-#define QMI_CTRL3		 0x04
-#define QMI_CTRL7		 0x08
-#define QMI_CTRL8		 0x09
-#define QMI_CTRL9		 0x0A
-#define QMI_STATUS1	 0x2F
-#define QMI_AX_L		 POD_QMI_AX_L
-#define QMI_WHO_VAL	 0x05
-
-// CTRL8 bit 6 selects which pin carries motion-detection events
-// (any/no/sig-motion, pedometer, tap). 0 = INT2, 1 = INT1. GPIO21 on this
-// board is wired to INT1, so the bit has to be set -- the reset default
-// routes every pedometer event to INT2, where nothing is listening.
-#define QMI_CTRL8_INT1_SEL (1 << 6)
-#define QMI_CTRL8_PEDO_EN	 (1 << 4)
+using esp_brookesia::apps::Imu;
 
 // ---- Optional SD-card CSV log ----
 // Step counts and settings live in NVS. The CSV is an opt-in extra, off by
@@ -77,14 +58,12 @@ namespace {
 	};
 
 	static PodConfig s_cfg;
-	static volatile int32_t s_steps_today		 = 0;
-	static int s_last_day										 = -1;
-	static TaskHandle_t s_imu_task					 = nullptr;
-	static volatile bool s_imu_stop					 = false;
-	static i2c_master_dev_handle_t s_imu_dev = nullptr;
-	static bool s_imu_ok										 = false;
-	static FILE *s_csv											 = nullptr;
-	static char s_csv_path[128]							 = "";
+	static volatile int32_t s_steps_today = 0;
+	static int s_last_day									= -1;
+	static TaskHandle_t s_imu_task				= nullptr;
+	static volatile bool s_imu_stop				= false;
+	static FILE *s_csv										= nullptr;
+	static char s_csv_path[128]						= "";
 
 	// Steps counted in RAM by the foreground task but not yet written to NVS.
 	// Every step the app counts while awake passes through here; NVS is only
@@ -116,54 +95,6 @@ namespace {
 	static char sensitivity_slider_label[64] = "Sensitivity: 25%";
 	static char step_count_str[16]					 = "0";
 	static float height_value								 = 175.0f;
-
-	// ---- I2C helpers ----
-	static bool qmi_write(uint8_t reg, uint8_t val) {
-		uint8_t buf[2] = { reg, val };
-		return i2c_master_transmit(s_imu_dev, buf, 2, 50) == ESP_OK;
-	}
-
-	static bool qmi_read(uint8_t reg, uint8_t *data, size_t len) {
-		return i2c_master_transmit_receive(s_imu_dev, &reg, 1, data, len, 50)
-					 == ESP_OK;
-	}
-
-	static bool qmi_init() {
-		if (s_imu_dev) return true;
-		i2c_master_bus_handle_t bus = bsp_i2c_get_handle();
-		if (!bus) return false;
-		i2c_device_config_t cfg = {};
-		cfg.dev_addr_length			= I2C_ADDR_BIT_LEN_7;
-		cfg.device_address			= QMI_ADDR;
-		cfg.scl_speed_hz				= 400000;
-		if (i2c_master_bus_add_device(bus, &cfg, &s_imu_dev) != ESP_OK)
-			return false;
-
-		uint8_t who = 0;
-		if (!qmi_read(QMI_WHO_AM_I, &who, 1) || who != QMI_WHO_VAL) {
-			ESP_UTILS_LOGW("QMI8658 not found (who=0x%02X)", who);
-			return false;
-		}
-		qmi_write(QMI_CTRL1, 0x60);	 // addr auto-inc, big endian
-		qmi_write(QMI_CTRL2, 0x25);	 // aFS=0b010 => +-8g, aODR=0b0101 => 250 Hz
-		qmi_write(QMI_CTRL7, 0x01);	 // enable accel
-		ESP_UTILS_LOGI("QMI8658 OK");
-		return true;
-	}
-
-	static bool qmi_read_accel(float &ax, float &ay, float &az) {
-		uint8_t buf[6];
-		if (!qmi_read(QMI_AX_L, buf, 6)) return false;
-		int16_t rx = (int16_t)((buf[1] << 8) | buf[0]);
-		int16_t ry = (int16_t)((buf[3] << 8) | buf[2]);
-		int16_t rz = (int16_t)((buf[5] << 8) | buf[4]);
-		// CTRL2 aFS = 0b010 => +-8g => 1g = 4096 LSB. The previous 8192 here
-		// matched a comment, not the register, and halved every reading.
-		ax = (float)rx / POD_LSB_PER_G;
-		ay = (float)ry / POD_LSB_PER_G;
-		az = (float)rz / POD_LSB_PER_G;
-		return true;
-	}
 
 	// ---- NVS-backed storage ----
 	// Everything that has to survive a power cut lives here: settings,
@@ -481,13 +412,12 @@ namespace {
 	// deep sleep; the two never run at the same time, so they cannot fight
 	// over the shared I2C bus.
 	static void imu_task(void *) {
-		if (!qmi_init()) {
+		if (!Imu::isRunning()) {
 			ESP_UTILS_LOGW("IMU init failed, task exiting");
 			s_imu_task = nullptr;
 			vTaskDelete(NULL);
 			return;
 		}
-		s_imu_ok = true;
 
 		// Housekeeping (day rollover, CSV rotation) only needs to run about
 		// once a second, not on every one of the 50 samples per second.
@@ -509,9 +439,9 @@ namespace {
 				}
 			}
 
-			float ax, ay, az;
-			if (qmi_read_accel(ax, ay, az)) {
-				if (detect_step(ax, ay, az)) {
+			Imu::Axes g;
+			if (Imu::readAccel(g)) {
+				if (detect_step(g.x, g.y, g.z)) {
 					s_steps_today++;
 					s_unflushed++;
 					log_step();
@@ -566,29 +496,6 @@ namespace {
 	RTC_DATA_ATTR static uint32_t s_pod_rtc_magic = 0;
 	RTC_DATA_ATTR static uint32_t s_ulp_loaded		= 0;
 	static constexpr uint32_t POD_MAGIC = 0xBEEFD06E;
-
-	static void qmi_enable_pedometer_engine()
-	{
-		// Only meaningful for the INT fallback. In I2C mode the ULP reads raw
-		// acceleration and does its own detection, so the on-chip pedometer
-		// engine (barely documented in the Rev 0.9 datasheet) is not relied on.
-		qmi_write(QMI_CTRL2, 0x25);								// aFS +-8g, aODR 250 Hz
-		qmi_write(QMI_CTRL1, 0x60 | (1 << 3));		// addr auto-inc, big endian, INT1 en
-		qmi_write(QMI_CTRL7, 0x01);								// accel on
-
-		uint8_t ctrl8 = 0;
-		qmi_read(QMI_CTRL8, &ctrl8, 1);
-		// Bit 6 picks the pin motion events land on. Reset default is INT2;
-		// GPIO21 on this board is INT1, so without this bit the ULP would
-		// watch a pin that never pulses.
-		ctrl8 |= QMI_CTRL8_PEDO_EN | QMI_CTRL8_INT1_SEL;
-		qmi_write(QMI_CTRL8, ctrl8);
-
-		// CTRL9 command 0x0D commits the pedometer parameters.
-		qmi_write(QMI_CTRL9, 0x0D);
-		vTaskDelay(pdMS_TO_TICKS(5));	 // datasheet: ack in under 2 ms
-		qmi_write(QMI_CTRL9, 0x00);
-	}
 
 	static void load_persisted_steps()
 	{
@@ -922,9 +829,12 @@ namespace esp_brookesia::apps {
 
 		// The ULP is stopped and the pads are back on the digital mux, so the
 		// IMU is ours again.
-		if (qmi_init()) {
+		if (Imu::start()) {
+			// The ULP reads raw counts at +-8g (pod_ulp_shared.h).
+			Imu::setAccel(Imu::AccelRange::G8, Imu::Odr::HZ_250);
 #if POD_ULP_MODE != POD_ULP_MODE_I2C
-			qmi_enable_pedometer_engine();
+			// INT fallback only: the I2C mode does its own detection.
+			Imu::enablePedometer();
 #endif
 		}
 

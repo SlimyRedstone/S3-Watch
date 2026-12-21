@@ -25,22 +25,21 @@
 
 #include <stdint.h>
 
+#include "pod_ulp_shared.h"
 #include "ulp_riscv.h"
 #include "ulp_riscv_gpio.h"
 #include "ulp_riscv_utils.h"
 
-#include "pod_ulp_shared.h"
-
 /* ---- Host-visible state. The linker exports each as ulp_<name>. ---- */
-volatile uint32_t batch_count = 0;	 /* steps since the host last read */
-volatile uint32_t total_pulses = 0;	 /* lifetime count, debug only */
-volatile uint32_t batch_target = POD_BATCH_TARGET;
-volatile uint32_t last_level = 0;		 /* INT mode: previous pin level */
-volatile uint32_t step_thr = 100;		 /* residual threshold, POD_ONE_G units */
-volatile uint32_t refract_ticks = 5; /* ticks ignored after a counted step */
-volatile uint32_t baseline = POD_ONE_G;	/* gravity tracker */
-volatile uint32_t last_mag = 0;			 /* most recent magnitude, debug only */
-volatile uint32_t i2c_errors = 0;		 /* failed bus transactions, debug only */
+volatile uint32_t batch_count		= 0; /* steps since the host last read */
+volatile uint32_t total_pulses	= 0; /* lifetime count, debug only */
+volatile uint32_t batch_target	= POD_BATCH_TARGET;
+volatile uint32_t last_level		= 0;	 /* INT mode: previous pin level */
+volatile uint32_t step_thr			= 100; /* residual threshold, POD_ONE_G units */
+volatile uint32_t refract_ticks = 5;	 /* ticks ignored after a counted step */
+volatile uint32_t baseline			= POD_ONE_G; /* gravity tracker */
+volatile uint32_t last_mag			= 0; /* most recent magnitude, debug only */
+volatile uint32_t i2c_errors		= 0; /* failed bus transactions, debug only */
 
 /* Not read by the host, but must survive between ticks. */
 static uint32_t refract_left = 0;
@@ -56,7 +55,7 @@ static uint32_t refract_left = 0;
  * IO mux with their input buffers enabled by the host before ulp_riscv_run().
  */
 
-#define I2C_DELAY() ulp_riscv_delay_cycles(POD_I2C_HALF_CYCLES)
+	#define I2C_DELAY() ulp_riscv_delay_cycles(POD_I2C_HALF_CYCLES)
 
 static inline void sda_low(void) {
 	ulp_riscv_gpio_output_level((gpio_num_t)POD_SDA_GPIO, 0);
@@ -191,7 +190,7 @@ fail:
 /* Integer square root. No FPU on the ULP, and a 16-iteration restoring
  * sqrt at 20 Hz is nothing. */
 static uint32_t isqrt32(uint32_t v) {
-	uint32_t rem = 0;
+	uint32_t rem	= 0;
 	uint32_t root = 0;
 
 	for (int i = 0; i < 16; i++) {
@@ -223,7 +222,7 @@ int main(void) {
 	az >>= POD_ACC_SHIFT;
 
 	uint32_t mag = isqrt32((uint32_t)(ax * ax + ay * ay + az * az));
-	last_mag = mag;
+	last_mag		 = mag;
 
 	/* Slow baseline tracks gravity, so tilting the wrist does not count. */
 	int32_t base = (int32_t)baseline;

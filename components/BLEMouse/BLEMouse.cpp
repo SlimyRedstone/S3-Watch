@@ -1,23 +1,14 @@
 #include "BLEMouse.hpp"
-#include "Settings.hpp"   // status-bar Bluetooth icon
+#include "Ble.hpp"
+#include "Settings.hpp"   // Bluetooth switch, status-bar Bluetooth icon, wake-lock
 #include <cstring>
 #include "esp_timer.h"
-#include "esp_random.h"
-#include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#include "nimble/nimble_port.h"
-#include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
-#include "host/util/util.h"
-#include "host/ble_store.h"
-#include "services/gap/ble_svc_gap.h"
-#include "services/gatt/ble_svc_gatt.h"
 
 extern "C" {
-    void ble_store_config_init(void);
-    int  ble_store_util_delete_peer(const ble_addr_t *peer_id_addr);
     LV_IMG_DECLARE(trackpad_icon);
 }
 
@@ -55,14 +46,10 @@ static const uint8_t HID_REPORT_MAP[] = {
 static const uint8_t HID_INFO[] = { 0x11, 0x01, 0x00, 0x02 };
 static const uint8_t HID_BOOT_FLAGS = 0;
 
-static uint16_t s_conn_handle  = BLE_HS_CONN_HANDLE_NONE;
+// Value handles, set by NimBLE when the Ble component registers gatt_svcs.
 static uint16_t s_input_h      = 0;
 static uint16_t s_consumer_h   = 0;
 static uint16_t s_boot_in_h    = 0;
-static uint8_t  s_addr_type    = 0;
-static volatile bool s_connected   = false;
-static volatile bool s_nimble_up   = false;
-static volatile bool s_stopping    = false;   // ble_set_enabled(false) in progress: no UI from gap_event()
 static uint8_t  s_proto_mode  = 1;
 static uint8_t  s_ctrl_pt     = 0;
 static const uint8_t REPORT_ID = 1;
@@ -144,274 +131,16 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
     { 0 },
 };
 
-static void start_advertising(void);
-
-static void notify_app(bool connected);
-
-static int gap_event(struct ble_gap_event *event, void *)
-{
-    switch (event->type) {
-    case BLE_GAP_EVENT_CONNECT:
-        if (event->connect.status == 0) {
-            s_conn_handle = event->connect.conn_handle;
-            s_connected = true;
-            notify_app(true);
-            // Some hosts (Windows) need us to start security right away.
-            ble_gap_security_initiate(event->connect.conn_handle);
-        } else {
-            start_advertising();
-        }
-        return 0;
-    case BLE_GAP_EVENT_DISCONNECT:
-        s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
-        s_connected = false;
-        notify_app(false);
-        start_advertising();
-        return 0;
-    case BLE_GAP_EVENT_ADV_COMPLETE:
-        start_advertising();
-        return 0;
-    case BLE_GAP_EVENT_ENC_CHANGE:
-        // Encryption result; nothing to do, but keep connection alive.
-        return 0;
-    case BLE_GAP_EVENT_PASSKEY_ACTION: {
-        struct ble_sm_io pk = {};
-        pk.action = event->passkey.params.action;
-        if (event->passkey.params.action == BLE_SM_IOACT_NUMCMP) {
-            pk.numcmp_accept = 1;
-            ble_sm_inject_io(event->passkey.conn_handle, &pk);
-        } else if (event->passkey.params.action == BLE_SM_IOACT_DISP) {
-            pk.passkey = 0;
-            ble_sm_inject_io(event->passkey.conn_handle, &pk);
-        }
-        return 0;
-    }
-    case BLE_GAP_EVENT_REPEAT_PAIRING: {
-        // Host has a stale bond; drop our copy and let pairing restart.
-        struct ble_gap_conn_desc desc;
-        if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
-            ble_store_util_delete_peer(&desc.peer_id_addr);
-        }
-        return BLE_GAP_REPEAT_PAIRING_RETRY;
-    }
-    default:
-        return 0;
-    }
-}
-
-// Advertising packet: 31 bytes. Flags (3) + TX power (3) + HID UUID (4) +
-// appearance (4) leave 15 bytes of name (2-byte field header). A longer
-// device name (Settings: device.name) goes shortened in the advertisement and
-// complete in the scan response (29 bytes); hosts list the scan-response
-// name. Before, a long name made ble_gap_adv_set_fields() fail silently.
-static constexpr size_t ADV_NAME_ROOM = 31 - 3 - 3 - 4 - 4 - 2;
-static constexpr size_t RSP_NAME_ROOM = 31 - 2;
-
-// Length of s cut to max bytes without splitting a UTF-8 character.
-static size_t utf8_cut(const char *s, size_t max)
-{
-    size_t n = strlen(s);
-    if (n <= max) return n;
-    n = max;
-    while (n > 0 && ((uint8_t)s[n] & 0xC0) == 0x80) n--;
-    return n;
-}
-
-static void start_advertising(void)
-{
-    struct ble_hs_adv_fields fields = {};
-    const char *name = ble_svc_gap_device_name();
-    const size_t name_len = strlen(name);
-    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    fields.tx_pwr_lvl_is_present = 1;
-    fields.tx_pwr_lvl = BLE_HS_ADV_TX_PWR_LVL_AUTO;
-    fields.name = (uint8_t *)name;
-    fields.name_len = (uint8_t)utf8_cut(name, ADV_NAME_ROOM);
-    fields.name_is_complete = (fields.name_len == name_len);
-    static const ble_uuid16_t adv_uuid = BLE_UUID16_INIT(0x1812);
-    fields.uuids16 = (ble_uuid16_t *)&adv_uuid;
-    fields.num_uuids16 = 1;
-    fields.uuids16_is_complete = 1;
-    fields.appearance = 0x03C2;
-    fields.appearance_is_present = 1;
-    int rc = ble_gap_adv_set_fields(&fields);
-    if (rc != 0) ESP_UTILS_LOGW("Advertising data rejected (rc=%d)", rc);
-
-    struct ble_hs_adv_fields rsp = {};                // empty when the name fits above
-    if (!fields.name_is_complete) {
-        rsp.name = (uint8_t *)name;
-        rsp.name_len = (uint8_t)utf8_cut(name, RSP_NAME_ROOM);
-        rsp.name_is_complete = (rsp.name_len == name_len);
-    }
-    rc = ble_gap_adv_rsp_set_fields(&rsp);
-    if (rc != 0) ESP_UTILS_LOGW("Scan response rejected (rc=%d)", rc);
-
-    struct ble_gap_adv_params adv_params = {};
-    adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
-    adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    ble_gap_adv_start(s_addr_type, NULL, BLE_HS_FOREVER, &adv_params, gap_event, NULL);
-}
-
-// Internal RAM free just before the stack was started, to log its real cost
-// once the host is up (BLE_MIN_INTERNAL_FREE is an estimate until measured).
-static size_t s_ble_free_before = 0;
-
-static void on_sync(void)
-{
-    ble_hs_id_infer_auto(0, &s_addr_type);
-    start_advertising();
-    if (s_ble_free_before != 0) {
-        const size_t now = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-        ESP_UTILS_LOGI("BLE up: internal RAM %u -> %u free, stack took %u B (min block now %u)",
-                       (unsigned)s_ble_free_before, (unsigned)now,
-                       (unsigned)(s_ble_free_before > now ? s_ble_free_before - now : 0),
-                       (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-        s_ble_free_before = 0;
-    }
-}
-
-static void on_reset(int reason) { (void)reason; }
-
-static void host_task(void *) { nimble_port_run(); nimble_port_freertos_deinit(); }
-
-static esp_err_t ble_mouse_init(const char *name)
-{
-    esp_err_t r = nvs_flash_init();
-    if (r == ESP_ERR_NVS_NO_FREE_PAGES || r == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        nvs_flash_erase();
-        nvs_flash_init();
-    }
-    nimble_port_init();
-
-    ble_hs_cfg.sync_cb     = on_sync;
-    ble_hs_cfg.reset_cb    = on_reset;
-    ble_hs_cfg.sm_io_cap   = BLE_SM_IO_CAP_NO_IO;
-    ble_hs_cfg.sm_bonding  = 1;
-    ble_hs_cfg.sm_sc       = 1;
-    ble_hs_cfg.sm_our_key_dist   = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
-    ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
-
-    ble_svc_gap_init();
-    ble_svc_gatt_init();
-
-    ble_gatts_count_cfg(gatt_svcs);
-    ble_gatts_add_svcs(gatt_svcs);
-
-    ble_svc_gap_device_name_set(name);
-
-    ble_store_config_init();
-
-    nimble_port_freertos_init(host_task);
-    return ESP_OK;
-}
-
-// Settings "Enable Bluetooth" switch (registered via Settings::setBluetoothHandler).
-// Runs on the LVGL task (switch handler), on the boot task below, or inline at
-// app init if that task could not be created.
-// Stopping blocks until the NimBLE host task has exited, a few ms.
-// The BLE controller allocates from internal SRAM only and the library asserts
-// instead of failing when that runs out. Check first; the host heap is in
-// PSRAM (CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL), the controller is not.
-static constexpr size_t BLE_MIN_INTERNAL_FREE  = 72 * 1024;
-static constexpr size_t BLE_MIN_INTERNAL_BLOCK = 24 * 1024;
-
-// Caller holds Settings::radioLock(): one start / stop at a time, and no
-// Wi-Fi start in between the RAM check and the controller allocation.
-static bool ble_set_enabled_locked(bool enable)
-{
-    using esp_brookesia::apps::Settings;
-    if (enable) {
-        if (s_nimble_up) return true;
-        const size_t free_b  = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-        const size_t block_b = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-        if (free_b < BLE_MIN_INTERNAL_FREE || block_b < BLE_MIN_INTERNAL_BLOCK) {
-            ESP_UTILS_LOGE("Bluetooth not started: internal RAM %u free / %u max block (need %u / %u)",
-                           (unsigned)free_b, (unsigned)block_b,
-                           (unsigned)BLE_MIN_INTERNAL_FREE, (unsigned)BLE_MIN_INTERNAL_BLOCK);
-            return false;
-        }
-        s_ble_free_before = free_b;
-        // Settings: device.name (<= 31 bytes = CONFIG_BT_NIMBLE_GAP_DEVICE_NAME_MAX_LEN)
-        if (ble_mouse_init(Settings::cfg.device.name) != ESP_OK) {
-            ESP_UTILS_LOGE("Bluetooth init failed");
-            return false;
-        }
-        s_nimble_up = true;
-        Settings::bluetooth_running = true;
-        ESP_UTILS_LOGI("Bluetooth on (internal RAM was %u free)", (unsigned)free_b);
-        return true;
-    }
-    if (!s_nimble_up) return true;
-
-    s_stopping = true;                        // gap_event() must not touch LVGL from here on
-    int rc = nimble_port_stop();              // drops links, waits for the host to stop
-    if (rc == 0) {
-        nimble_port_deinit();                 // host + HCI + controller down (memory kept for restart)
-        s_nimble_up = false;
-        Settings::bluetooth_running = false;
-        ESP_UTILS_LOGI("Bluetooth off");
-    } else {
-        ESP_UTILS_LOGW("nimble_port_stop failed: %d", rc);
-    }
-    s_stopping    = false;
-    s_connected   = false;
-    s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
-    s_input_h = s_consumer_h = s_boot_in_h = 0;
-    notify_app(false);                        // status-bar icon + app label
-    return !s_nimble_up;
-}
-
-static bool ble_set_enabled(bool enable)
-{
-    esp_brookesia::apps::Settings::radioLock();
-    const bool ok = ble_set_enabled_locked(enable);
-    esp_brookesia::apps::Settings::radioUnlock();
-    return ok;
-}
-
-// Boot start of the stack, caller holds Settings::radioLock(). cfg is read
-// here, not at init: the Settings switch may have turned Bluetooth off since
-// (its handler waits for the lock, so it runs before or after this, never
-// during).
-static void ble_boot_start_locked()
-{
-    using esp_brookesia::apps::Settings;
-    if (Settings::cfg.bluetooth.enabled && !ble_set_enabled_locked(true)) {
-        ESP_UTILS_LOGW("Bluetooth enabled in Settings but could not start");
-    }
-}
-
-// Was ble_set_enabled(true) inline in BLEMouse::init(): nimble_port_init()
-// (controller + host) on app_main, during app install, with the LVGL lock
-// held. Now off that path. Core 0, as before: radio core (main.cpp), so the
-// controller interrupt stays there. Priority 1 = app_main's: shares core 0
-// with the rest of the boot instead of preempting it.
-// arg != nullptr: BLEMouse::init() already holds the radio lock for us.
-static void ble_boot_task(void *arg)
-{
-    using esp_brookesia::apps::Settings;
-    if (arg == nullptr) Settings::radioLock();
-    ble_boot_start_locked();
-    Settings::radioUnlock();
-    vTaskDelete(nullptr);
-}
-
 static void send_mouse_report(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel = 0)
 {
-    if (!s_connected || s_input_h == 0) return;
-    uint8_t r[4] = { buttons, (uint8_t)dx, (uint8_t)dy, (uint8_t)wheel };
-    struct os_mbuf *om = ble_hs_mbuf_from_flat(r, sizeof(r));
-    if (!om) return;
-    ble_gatts_notify_custom(s_conn_handle, s_input_h, om);
+    const uint8_t r[4] = { buttons, (uint8_t)dx, (uint8_t)dy, (uint8_t)wheel };
+    esp_brookesia::apps::Ble::notify(s_input_h, r, sizeof(r));
 }
 
 extern "C" void ble_mouse_send_consumer(uint16_t code)
 {
-    if (!s_connected || s_consumer_h == 0) return;
-    uint8_t r[2] = { (uint8_t)(code & 0xFF), (uint8_t)((code >> 8) & 0xFF) };
-    struct os_mbuf *om = ble_hs_mbuf_from_flat(r, sizeof(r));
-    if (!om) return;
-    ble_gatts_notify_custom(s_conn_handle, s_consumer_h, om);
+    const uint8_t r[2] = { (uint8_t)(code & 0xFF), (uint8_t)((code >> 8) & 0xFF) };
+    esp_brookesia::apps::Ble::notify(s_consumer_h, r, sizeof(r));
 }
 
 #include "bsp/esp-bsp.h"
@@ -498,24 +227,15 @@ bool BLEMouse::init()
     // App inits run in registry order, which is not defined: make sure the
     // saved config is loaded before reading the Bluetooth switch.
     Settings::ensureLoaded();
-    Settings::setBluetoothHandler(&ble_set_enabled);
+    Ble::addServices(gatt_svcs);                  // before the stack starts
+    Ble::setAdvertising(0x1812, 0x03C2);          // HID service, mouse appearance
+    Ble::addListener(&BLEMouse::onConnectionChanged);
     if (!Settings::cfg.bluetooth.enabled) {
         ESP_UTILS_LOGI("Bluetooth disabled in Settings, stack not started");
         return true;
     }
-
-    // Stack started by ble_boot_task(), not here. The radio lock is taken now
-    // when free (no wait on the boot path), so a Wi-Fi start queued later by
-    // Settings::init() comes after Bluetooth, as when it started inline. The
-    // task releases it. Lock busy (Wi-Fi already starting): the task waits.
-    const bool locked = Settings::radioLock(0);
-    void *handover = reinterpret_cast<void *>(static_cast<uintptr_t>(locked));
-    if (xTaskCreatePinnedToCore(&ble_boot_task, "ble_boot", 4096, handover, 1, nullptr, 0) != pdPASS) {
-        ESP_UTILS_LOGW("BLE boot task not created: starting inline");
-        if (!locked) Settings::radioLock();
-        ble_boot_start_locked();
-        Settings::radioUnlock();
-    }
+    // Off the boot path; a Wi-Fi start queued later by Settings::init() comes after Bluetooth.
+    Ble::startInBackground();
     return true;
 }
 
@@ -524,7 +244,7 @@ bool BLEMouse::deinit() { return true; }
 bool BLEMouse::run()
 {
     claimButton();
-    if (!s_nimble_up) {
+    if (!Ble::isRunning()) {
         ESP_UTILS_LOGW("Bluetooth is off (Settings > Bluetooth); the pad will not send anything");
     }
     lv_obj_t *scr = lv_scr_act();
@@ -565,7 +285,7 @@ bool BLEMouse::run()
     // lv_obj_set_style_text_color(_lbl_status, lv_color_white(), 0);
     // lv_obj_set_style_text_font(_lbl_status, &lv_font_montserrat_18, 0);
     // lv_obj_align(_lbl_status, LV_ALIGN_BOTTOM_MID, 0, 0);
-    // lv_label_set_text(_lbl_status, s_connected ? "Connected" : "Advertising...");
+    // lv_label_set_text(_lbl_status, Ble::isConnected() ? "Connected" : "Advertising...");
 
     refreshStatusIcon();
 
@@ -799,28 +519,21 @@ void BLEMouse::refreshStatusIcon()
     // The Wi-Fi icon used to mirror the BLE link here. The status bar now has
     // its own Bluetooth icon (Settings), and the Wi-Fi icon follows the Wi-Fi /
     // ESP-NOW switches. Caller holds the LVGL lock.
-    Settings::setBluetoothConnected(s_connected);
+    Settings::setBluetoothConnected(Ble::isConnected());
 }
 
-void BLEMouse::onConnectionChanged(bool /*connected*/)
+void BLEMouse::onConnectionChanged(bool connected, void *)
 {
-    // Reached from gap_event(), i.e. the NimBLE host task, not the LVGL task.
-    // LVGL is not thread safe: take the port lock. The LVGL task holds the
-    // same recursive mutex around lv_timer_handler(), so this serialises the
-    // label/status-bar update against rendering and the panel flush.
+    // Ble listener: NimBLE host task, or the caller of Ble::stop(). LVGL is not
+    // thread safe: take the port lock (recursive, held by the LVGL task around
+    // lv_timer_handler()). The status-bar icon is Settings' own listener.
+    if (_instance == nullptr || _instance->_lbl_status == nullptr) return;
     if (!bsp_display_lock(1000)) {
         ESP_UTILS_LOGW("BLE state change: LVGL lock timeout, UI not updated");
         return;
     }
-    // Status-bar Bluetooth icon (Settings owns it). Independent of whether
-    // the BLE Mouse screen is open.
-    Settings::setBluetoothConnected(s_connected);
-
-    if (_instance != nullptr) {
-        if (_instance->_lbl_status) {
-            lv_label_set_text(_instance->_lbl_status, s_connected ? "Connected" : "Advertising...");
-        }
-        _instance->refreshStatusIcon();
+    if (_instance != nullptr && _instance->_lbl_status != nullptr) {
+        lv_label_set_text(_instance->_lbl_status, connected ? "Connected" : "Advertising...");
     }
     bsp_display_unlock();
 }
@@ -831,9 +544,3 @@ ESP_UTILS_REGISTER_PLUGIN_WITH_CONSTRUCTOR(systems::base::App, BLEMouse, APP_NAM
 })
 
 } // namespace esp_brookesia::apps
-
-static void notify_app(bool connected)
-{
-    if (s_stopping) return;   // the switch handler owns the UI update while stopping
-    esp_brookesia::apps::BLEMouse::onConnectionChanged(connected);
-}

@@ -1,0 +1,11 @@
+# EEZ Studio / SquareLine output: generated, never formatted. '*' stops at '/'.
+components/*/ui/*
+components/*/ui/*/*
+components/*/ui/*/*/*
+components/brookesia_core/systems/*/widgets/*/ui/*
+components/brookesia_core/systems/*/widgets/*/ui/*/*
+managed_components/*
+managed_components/*/*
+managed_components/*/*/*
+managed_components/*/*/*/*
+managed_components/*/*/*/*/*

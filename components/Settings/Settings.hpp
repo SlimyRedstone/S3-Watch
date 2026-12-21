@@ -7,13 +7,14 @@
  *      missing or its file is broken. Other apps read Settings::cfg directly.
  *   2. Background service: feed the Brookesia status-bar battery icon from
  *      the AXP2101 PMU, drive the vibration motor on UI touches, keep the
- *      Bluetooth status-bar icon in sync.
+ *      Bluetooth status-bar icon in sync, send the battery level over BLE.
  *   3. Foreground UI: the EEZ-generated menu in ui/ (never edited by hand).
  *      The C getters/setters it calls live in Settings.cpp and are plain
  *      views over AppConfig; the slider/switch handlers apply the value to
  *      the hardware and schedule a save.
- *   4. Wi-Fi owner (SettingsWifi.cpp): the only code that starts, connects
- *      and stops the station. Apps ask for a connection with requestWifi().
+ *   4. Radio switches: feeds the Wifi (networks, hostname, switches), Ble
+ *      (device name, on / off) and EspNow (switch) components. Apps use
+ *      those components directly. The SD card is mounted through Config.
  *   5. Battery rows and statistics (SettingsBattery.cpp): status, voltages,
  *      estimated current and battery life (awake / sleeping).
  *   6. Power (SettingsPower.cpp): AXP2101 PMU, backlight, AOD, light / deep
@@ -105,8 +106,8 @@ public:
         struct Bluetooth { bool enabled = false; } bluetooth;
         struct Wifi {
             bool enabled          = false;   // "Enable WiFi" switch: apps may use Wi-Fi
-            bool disabled_on_boot = false;   // true: radio off until an app asks (requestWifi())
-            // The saved networks (wifi.ssid / wifi.pass) are kept by SettingsWifi.cpp, see wifiNetworkCount().
+            bool disabled_on_boot = false;   // true: radio off until an app asks (Wifi::start())
+            // The saved networks (wifi.ssid / wifi.pass) are kept by the Wifi component, see Wifi::networkCount().
         } wifi;
         struct Espnow    { bool enabled = false; } espnow;
         struct Battery   { bool show_percentage = false; } battery;     // "Display percentage" switch
@@ -140,15 +141,13 @@ public:
     // held at their last sync. At boot only the SD file is hashed and compared
     // with it. Was "sync_hash" (u32 FNV-1a), erased at the first store.
     static constexpr const char *CFG_NVS_SYNC_KEY  = "sync_sha256";
-    // Longest wait for the background SD mount: ESP-IDF gives a card up to 3 s
-    // to finish its power-up (300 x 10 ms ACMD41 polls), plus the FAT mount.
-    static constexpr uint32_t SD_WAIT_MS = 3500;
 
     // Load cfg once, from the flash copy (NVS, a few ms; defaults if none),
-    // and start the SD card mount in the background ("settings_sd" task).
+    // and start the SD card mount in the background ("settings_sd" task,
+    // Config::mountSdCard(); apps wait for it with Config::waitSdCard()).
     // Idempotent, safe from any app's init(): the registry order of app inits
     // is not defined, so an app that needs a setting at init time (BLEMouse)
-    // calls this first. Returns isSdMounted(), usually false this early.
+    // calls this first. Returns Config::isSdMounted(), usually false this early.
     //
     // Once mounted, SHA-256(SD file) is compared with the sync hash in NVS:
     //  - equal: SD unchanged since the last sync. save() brings it in line
@@ -183,15 +182,10 @@ public:
     // turns the motor off). Callable from any task.
     static void vibrate(uint32_t ms = 0);
 
-    // Bluetooth on/off is owned by the BLE app (BLEMouse). It registers a
-    // handler at init; the Settings switch calls it. Settings cannot depend
-    // on BLEMouse at link time (BLEMouse already depends on Settings).
-    // The handler returns false if the requested state could not be reached
-    // (e.g. not enough internal RAM to start the controller).
-    using BluetoothHandler = bool (*)(bool enable);
-    static void setBluetoothHandler(BluetoothHandler handler);
-    static bool applyBluetooth();                      // handler(cfg.bluetooth.enabled)
-    static volatile bool bluetooth_running;            // set by the BLE app while the stack is up
+    // "Enable Bluetooth" switch: Ble::start() / Ble::stop() per cfg.bluetooth.enabled.
+    // false if that state could not be reached (e.g. not enough internal RAM to start the controller).
+    // Boot start: BLEMouse::init(), once its HID service is added.
+    static bool applyBluetooth();
 
     // Display > "Delete Wallpaper" (SettingsWallpaper.cpp). The wallpaper lives in main/ (wallpaper.cpp), which
     // depends on Settings: main registers the eraser. Called after the user confirms, on a worker task with an
@@ -202,15 +196,6 @@ public:
     // nullptr: shown and stored, else the reason (static text).
     using WallpaperSetter = const char *(*)(const char *path);
     static void setWallpaperSetter(WallpaperSetter setter);
-
-    // Radio stacks, one change at a time: Wi-Fi start (its worker task) and
-    // Bluetooth start / stop (BLE app). Started together, both pass their
-    // internal RAM checks, then run out, and the BT controller asserts instead
-    // of failing. No LVGL inside the lock. Binary semaphore, not a mutex:
-    // any task may release it (the BLE app takes it at init on the main task,
-    // its boot task releases it). timeout_ms UINT32_MAX = wait forever.
-    static bool radioLock(uint32_t timeout_ms = UINT32_MAX);
-    static void radioUnlock();
 
     // LVGL performance monitor (FPS / CPU / render+flush time, bottom right)
     // shown or hidden per cfg.developer.performance_counter. LVGL creates it
@@ -299,64 +284,8 @@ public:
     // NTP sync worker running, after Yes (no sleep).
     static bool isTimeSyncBusy();
 
-    // Station connected with an IP (= wifiStatus() == CONNECTED).
-    static bool isWifiConnected();
-    // SD card mounted (settings file, firmware downloads). False while the
-    // background mount started by ensureLoaded() is still running.
-    static bool isSdMounted();
-    // Waits for the background mount to end (card ready or absent), then
-    // isSdMounted(). For code that reads the card early (Sonometer options).
-    // Blocks the caller: on the LVGL task only right after a cold power-on
-    // (card power-up, ~2 s), else it returns at once.
-    static bool waitSdCard(uint32_t timeout_ms = SD_WAIT_MS);
-
-    // ---- Wi-Fi (SettingsWifi.cpp) ----
-    // Settings owns the radio, any app may ask for a connection (baton):
-    //   if (Settings::requestWifi()) {            // false: Wi-Fi off / no valid network saved
-    //       if (Settings::waitWifi()) { ...use the network... }   // worker thread, not the LVGL task
-    //       Settings::releaseWifi();               // once per successful requestWifi()
-    //   }
-    // An LVGL app can instead poll wifiStatus() from an lv_timer.
-    //  - wifi.enabled false: nothing runs, requestWifi() returns false.
-    //  - disabled_on_boot false: connects at boot and stays connected.
-    //  - disabled_on_boot true: radio off until requested, off again
-    //    WIFI_IDLE_STOP_MS after the last releaseWifi().
-    // Connecting = each saved network in order until one gives an IP. When
-    // all fail the radio is turned off; the next request tries again.
-    enum class WifiStatus : uint8_t {
-        DISABLED,     // settings.wifi.enabled is false
-        IDLE,         // enabled, radio off, nobody asked yet
-        CONNECTING,   // trying the saved networks
-        CONNECTED,    // station has an IP
-        FAILED,       // no saved network answered, none saved, or the list is invalid
-    };
-    struct WifiNetwork {
-        char ssid[33];                                 // 1..32 bytes
-        char pass[65];                                 // up to 64 (64 = raw hex key)
-        bool has_pass;                                 // false: open network ("pass" entry is false)
-    };
-    static constexpr int      WIFI_MAX_NETWORKS        = 10;
-    static constexpr uint32_t WIFI_ATTEMPT_TIMEOUT_MS  = 20000;   // one network: scan + auth + DHCP
-    static constexpr uint32_t WIFI_IDLE_STOP_MS        = 30000;   // disabled_on_boot: radio off after the last release
-    // Internal RAM needed to start the radio (estimate, like BLEMouse's): tune
-    // with the "Radio on: internal RAM A -> B free" log line.
-    static constexpr size_t   WIFI_MIN_INTERNAL_FREE   = 56 * 1024;
-    static constexpr size_t   WIFI_MIN_INTERNAL_BLOCK  = 16 * 1024;
-
-    static bool requestWifi();                         // registers the need and returns at once
-    static void releaseWifi();
-    // Blocks until connected (true), the attempt failed or Wi-Fi was turned
-    // off (false). timeout_ms 0 = the time one pass over the list can take.
-    static bool waitWifi(uint32_t timeout_ms = 0);
-    static WifiStatus wifiStatus();
-    static const char *wifiStatusText();               // user-readable, for message boxes
-    static int  wifiRssi();                            // dBm while connected, else 0
-    static bool wifiIpText(char *out, size_t len);     // "192.168.1.20" while connected, else false + ""
-    static bool wifiInUse();                           // an app holds a request (no sleep)
-    static int  wifiNetworkCount();
-    // Boot and "Enable WiFi" switch: start, keep or stop the radio per cfg.wifi.
+    // Boot and the WiFi switches: Wifi::configure() per cfg.wifi (start, keep or stop the radio).
     static void applyWifi();
-    static volatile bool wifi_running;                 // radio started (no forced light sleep)
 
     // VBUS present (USB plugged). False if the PMU is not reachable.
     static bool isCharging();
@@ -488,7 +417,7 @@ public:
     static bool handleSmartShutdownWake();
 
     // Bluetooth status-bar icon (shown next to the SD-card icon while a BLE
-    // central is connected). Called by BLEMouse from its connection callback.
+    // central is connected). Called from Settings' Ble listener (init()).
     // Caller must hold the LVGL lock. Safe to call before the status bar
     // exists: the state is remembered and applied by the status timer.
     static void setBluetoothConnected(bool connected);
@@ -515,10 +444,8 @@ private:
     static bool saveLocked();                          // save(), storage lock held
     static void sdSync(bool show_icon);                // mount + compare + sync (see ensureLoaded())
     static void sdSyncTask(void *arg);                 // sdSync() on the "settings_sd" task
+    static void sdCheck(bool mounted);                 // Config::mountSdCard() hook: compare + sync
     static void showSdIcon();                          // status-bar SD icon once mounted (LVGL lock held)
-    // settings.wifi.ssid / pass <-> the network list (SettingsWifi.cpp).
-    static void wifiListFromJson(cJSON *wifi);
-    static void wifiListToJson(cJSON *wifi);
     // settings.apps.unloaded <-> cfg.apps (SettingsApps.cpp). nullptr: none unloaded.
     static void appsFromJson(cJSON *apps);
     static void appsToJson(cJSON *apps);
@@ -528,7 +455,7 @@ private:
     static void batteryInit();                         // statistics <- NVS (init, after ensureLoaded())
     static void batteryTick();                         // status timer: gauge sample every 10 s, periodic save
     static void batteryBindLabels(lv_obj_t *root);     // run(): find the Battery rows
-    static bool pmuOpen();                             // init(): measures, power key, charger, IRQs
+    static bool pmuOpen();                             // init(): measures, power key timings, charger
     static bool statusBattery(int &pct, bool &charging, bool &battery);   // status timer, caches batteryPercent()
     static void powerInit();                           // init(): poll timer, sleep monitor, click
     static void powerDeinit();
@@ -545,7 +472,6 @@ private:
     static bool _bt_connected;
     static bool _bt_icon_shown;
     static void syncBluetoothIcon();
-    static BluetoothHandler _bt_handler;
 
     // Background status-bar update timer (always alive after init()).
     lv_timer_t *_status_timer = nullptr;
