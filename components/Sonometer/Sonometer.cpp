@@ -17,7 +17,7 @@
 #include <cstring>
 
 #include "bsp/esp-bsp.h"
-#include "bsp_board_extra.h"
+#include "Sound.hpp"
 #include "cJSON.h"
 #include "esp_dsp.h"
 #include "esp_heap_caps.h"
@@ -40,10 +40,11 @@ LV_IMG_DECLARE(sonometer_icon);
 }
 #include "Sonometer_actions.h"	// EEZ actions (no actions.h in the export)
 
+using esp_brookesia::apps::Sound;
+
 static_assert(
-		SOUND_ADC_PGA_GAIN_DB == CODEC_DEFAULT_ADC_VOLUME,
-		"SOUND_ADC_PGA_GAIN_DB must match the gain bsp_extra applies "
-		"(CODEC_DEFAULT_ADC_VOLUME)");
+		SOUND_ADC_PGA_GAIN_DB == Sound::MIC_GAIN_DB,
+		"SOUND_ADC_PGA_GAIN_DB must match the gain Sound applies (MIC_GAIN_DB)");
 
 namespace {
 
@@ -205,15 +206,15 @@ namespace {
 	}
 
 	/*
-	@brief Opens the ES7210 at 48 kHz / 32-bit stereo through bsp_extra (also
-	applies the PGA gain)
+	@brief Opens the ES7210 at 48 kHz / 32-bit stereo through Sound (also
+	applies the PGA gain). Fails while the Recorder records.
 	*/
 	static esp_err_t sound_input_start(void) {
-		esp_err_t err
-				= bsp_extra_codec_init();	 // no-op if another app already did it
-		if (err != ESP_OK) return err;
-		return bsp_extra_codec_set_fs(
-				I2S_MIC_SAMPLE_RATE, I2S_MIC_BITS_PER_CHANNEL, I2S_SLOT_MODE_STEREO);
+		const Sound::Format fmt
+				= { I2S_MIC_SAMPLE_RATE, (uint8_t)I2S_MIC_BITS_PER_CHANNEL,
+						(uint8_t)I2S_MIC_CHANNELS };
+		if (!Sound::setMicFormat(fmt) || !Sound::startMic()) return ESP_FAIL;
+		return ESP_OK;
 	}
 
 	/*
@@ -1509,10 +1510,9 @@ namespace {
 				size_t need = (SONO_WINDOW - n) + warmup_left;
 				size_t want
 						= std::min<size_t>(I2S_MIC_READ_FRAMES, need) * I2S_MIC_FRAME_BYTES;
-				size_t bytes_read = 0;
-				esp_err_t err			= bsp_extra_i2s_read(s_rx_buf, want, &bytes_read, 50);
-				if (err != ESP_OK) {
-					ESP_LOGW(TAG, "I2S read failed: %d", (int)err);
+				const size_t bytes_read = Sound::readMic(s_rx_buf, want);
+				if (bytes_read == 0) {
+					ESP_LOGW(TAG, "Mic read failed");
 					read_ok = false;
 					vTaskDelay(pdMS_TO_TICKS(100));	 // no busy loop if I2S keeps failing
 					break;
@@ -1572,7 +1572,7 @@ namespace {
 			set_var_sound_level((const char *)text);
 		}
 
-		bsp_extra_codec_dev_stop();	 // powers the codecs down until the next run()
+		Sound::stopMic();	 // powers the mics down until the next run()
 		s_sound_task = nullptr;
 		vTaskDelete(NULL);
 	}

@@ -7,7 +7,7 @@
 
 /*
 @brief Microphone input: ES7210 ADC, MIC1 on the left slot, MIC2 on the right slot
-@note Opened through bsp_extra (shared with the ES8311 speaker codec and the Recorder app)
+@note Opened through the Sound component: one mic user at a time (not while the Recorder records)
 @note 32-bit slots: the ES7210 24-bit result is left-aligned in each int32, and the I2S master clock stays at 256 x fs
 */
 #define I2S_MIC_SAMPLE_RATE             (uint32_t)48000     // the A-weighting coefficients are computed for 48 kHz
@@ -24,7 +24,7 @@
 @note Full scale = 94 + |SOUND_REF_DBFS| dB SPL (about 114 dB SPL with these values); lower the PGA gain to measure louder sounds
 */
 #define SOUND_MIC_SENSITIVITY_DBV       (-38.0f)            // dBV/Pa at 1 kHz, UNVERIFIED
-#define SOUND_ADC_PGA_GAIN_DB           (24.0f)             // must equal CODEC_DEFAULT_ADC_VOLUME (bsp_extra), ES7210 steps are 3 dB
+#define SOUND_ADC_PGA_GAIN_DB           (24.0f)             // must equal Sound::MIC_GAIN_DB, ES7210 steps are 3 dB
 #define SOUND_ADC_FULL_SCALE_VRMS       (2.0f)              // ES7210: 2 * AVDD / 3.3 Vrms differential, AVDD = 3.3 V
 
 #define SOUND_LEVEL_MINIMUM     (int32_t)30

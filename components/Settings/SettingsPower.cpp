@@ -29,6 +29,7 @@
 #include "esp_timer.h"
 #include "esp_rtc_time.h"
 #include "driver/rtc_io.h"
+#include "esp32s3/rom/rtc.h"    // RTC_DISABLE_ROM_LOG
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -440,6 +441,7 @@ static void deep_sleep_on_button()
     rtc_gpio_hold_en(btn);
     esp_sleep_enable_ext1_wakeup(1ULL << btn, ESP_EXT1_WAKEUP_ANY_LOW);
     Settings::smartShutdownArm(Settings::SLEEPER_BUTTON);
+    Settings::romLogBeforeDeepSleep(Settings::SLEEPER_BUTTON);
     gpio_deep_sleep_hold_en();
     esp_deep_sleep_start();
 }
@@ -542,6 +544,34 @@ bool Settings::handleSmartShutdownWake()
     smartShutdownIfDue();
     deep_sleep_on_button();                            // not due / on USB: timer re-armed
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// ROM boot log (Developer > "Enable ROM logging on boot")
+// ---------------------------------------------------------------------------
+RTC_DATA_ATTR static bool s_rom_log_quiet = false;    // sleep-loop wakes do not load the config
+
+// Undoes esp_deep_sleep_disable_rom_logging() (no IDF call for it): XTAL value kept in both halves.
+static void rom_log_enable()
+{
+    REG_CLR_BIT(RTC_CNTL_STORE4_REG, RTC_DISABLE_ROM_LOG);
+}
+
+void Settings::applyRomLogging()
+{
+    s_rom_log_quiet = !cfg.developer.rom_logging;
+    rom_log_enable();                                  // the next deep sleep decides again
+}
+
+void Settings::romLogBeforeDeepSleep(Sleeper who)
+{
+    // Sleep loop: periodic wakes that sleep again without the UI (ULP batch, Smart Shutdown timer).
+    const bool loop = who == SLEEPER_ULP || (who == SLEEPER_BUTTON && s_ss_deadline_us != 0);
+    if (loop && s_rom_log_quiet) {
+        esp_deep_sleep_disable_rom_logging();
+    } else {
+        rom_log_enable();
+    }
 }
 
 // ---------------------------------------------------------------------------

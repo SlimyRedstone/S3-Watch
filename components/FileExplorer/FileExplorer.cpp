@@ -1,5 +1,7 @@
 #include "FileExplorer.hpp"
 #include "Settings.hpp"
+#include "Sound.hpp"
+#include "file_explorer_bridge.h"
 
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
@@ -58,6 +60,26 @@ bool FileExplorer::back()
 bool FileExplorer::close()
 {
     return true;
+}
+
+extern "C" bool FileExplorer_audio_supported(const char *name)
+{
+    return Sound::canPlay(name);
+}
+
+extern "C" bool FileExplorer_audio_play(const char *path)
+{
+    return Sound::playFile(path);
+}
+
+extern "C" void FileExplorer_audio_stop(void)
+{
+    Sound::stop();
+}
+
+extern "C" bool FileExplorer_audio_playing(void)
+{
+    return Sound::isPlaying();
 }
 
 ESP_UTILS_REGISTER_PLUGIN_WITH_CONSTRUCTOR(systems::base::App, FileExplorer, APP_NAME, []()

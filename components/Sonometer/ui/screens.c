@@ -9,9 +9,9 @@
 
 #include <string.h>
 
-objects_t Sonometer_objects;
+Sonometer_objects_t Sonometer_objects;
 
-screen_main_state_t Sonometer_screen_main_state;
+Sonometer_screen_main_state_t Sonometer_screen_main_state;
 
 // Global state variables
 
@@ -41,7 +41,7 @@ lv_obj_t *Sonometer_tick_value_change_obj;
 //
 
 void Sonometer_create_screen_main() {
-    screen_main_state_t *state = &Sonometer_screen_main_state;
+    Sonometer_screen_main_state_t *state = &Sonometer_screen_main_state;
     (void)state;
     lv_obj_t *obj = lv_obj_create(0);
     Sonometer_objects.main = obj;
@@ -681,7 +681,7 @@ void Sonometer_create_screen_main() {
 }
 
 void Sonometer_tick_screen_main() {
-    screen_main_state_t *state = &Sonometer_screen_main_state;
+    Sonometer_screen_main_state_t *state = &Sonometer_screen_main_state;
     (void)state;
     {
         const char *new_val = get_var_sound_level();
@@ -733,7 +733,7 @@ void Sonometer_tick_screen_by_id(enum ScreensEnum screenId) {
 // Fonts
 //
 
-ext_font_desc_t Sonometer_fonts[] = {
+Sonometer_ext_font_desc_t Sonometer_fonts[] = {
 #if LV_FONT_MONTSERRAT_8
     { "MONTSERRAT_8", &lv_font_montserrat_8 },
 #endif

@@ -1307,6 +1307,143 @@ Behaviour changes:
 - Not built. ESP toolchain compile OK: `Recorder.cpp`, `ClockApp.cpp`, `UserButton.cpp`, `SettingsPower.cpp`,
   `BLEMultiMedia.cpp`, `BLEMouse.cpp`, `main/boot.cpp`.
 
+### Podometer: Goertzel walk gate, awake and ULP (`Podometer.cpp`, `ulp/main.c`, `pod_ulp_shared.h`)
+
+- False positives: every peak over the threshold was a step (wrist flick, tap, bump). Peaks are now held per
+  3.2 s window and counted only while the motion is a walk.
+- A window passes when the strongest Goertzel bin of the residual lies in 0.94-3.44 Hz (bins 3-11, one extra
+  bin each side must be lower) and holds, with its strongest neighbour, >= 25 % of the window's energy. Held
+  peaks count once 2 windows in a row pass, then as long as they pass. Parameters `POD_WALK_*` in
+  `pod_ulp_shared.h`, shared by both detectors.
+- Awake: float Goertzel, 160 samples at 50 Hz. Task paced by `vTaskDelayUntil` (was `vTaskDelay(20)`, ~48-49
+  Hz). On task exit, the unfinished window counts if a walk is going on.
+- ULP: Q14 integer Goertzel, 64 samples at 20 Hz, ~130 instructions per tick. `POD_ULP_WALK_GATE` in
+  `ulp/main.c`: 1 (default) walk gate, 0 the older detector (every peak). ULP image 2.2 KB (was 1.3 KB) of 6 KB.
+- `ulp_restart` (new, both modes): set by the host on a normal sleep, the ULP drops the stale window (its
+  peaks too, up to 3.2 s of steps). Not set when re-sleeping after a ULP batch wake: the window goes on (the
+  batch wake lands on a window end anyway).
+- `total_pulses` (ULP, debug): raw peaks; `batch_count`: counted steps.
+- Simulation (synthetic signals): walks 1.0-3.4 Hz 97-100 % kept; taps, 0.7 Hz arm waves 0 %, bus vibration
+  1 %, vigorous random arm motion 24 % of windows passed. To tune on real walks: `POD_WALK_RATIO_PCT`.
+- Not built. ESP toolchain compile OK: `Podometer.cpp`; ULP `main.c` compiled and linked both ways (all host
+  symbols present). Host test: ULP gate code == Python model.
+
+### EEZ prefixing: every script on the current rules (`dev/`, Flashlight)
+
+- `dev/new_app.py`: the embedded `update_eez.py` was the old one (struct members prefixed, CRLF lost). It is now
+  the current one: output byte-identical to the apps' copies.
+- `dev/prefix_eez.py` (run by `main/CMakeLists.txt` on every configure, all apps): same rules as `update_eez.py`.
+  Struct / union names prefixed, members never (declarations, `.x` / `->x`; prefixed ones restored), `#include`
+  lines skipped, line endings kept. Its own wider name regexes kept (`[N]` arrays, `*name` variables). It was the
+  only prefixer of Settings, Sonometer and Flashlight.
+- `components/Flashlight/update_eez.py` (new): its `CMakeLists.txt` already ran it, so every configure warned
+  `update_eez.py failed (rc=2)`.
+- `dev/Podometer/update_eez.py`: copy of the current Podometer one (not built).
+- Next configure, struct names only: Flashlight `ext_img_desc_t`; Settings `objects_t`, `ext_img_desc_t`,
+  `menu_section`; Sonometer `objects_t`, `ext_img_desc_t`, `ext_font_desc_t`, `screen_main_state_t` ->
+  `<App>_...` (12 files, `ui/` only, none used outside it). Other apps: no change.
+- Tested on copies of every app's `ui/`, `prefix_eez.py` before and after the per-app scripts: same result,
+  second configure = no change. ESP toolchain compile OK on the rewritten Settings / Sonometer / Flashlight
+  `screens.c`, `images.c`, and on `Settings.cpp`, `Sonometer.cpp`, `Flashlight.cpp` against them.
+
+### ESP-NOW v2 packets (`EspNow.hpp|cpp`)
+
+- IDF 5.5.2 is ESP-NOW v2.0 (no menuconfig option): receives up to 1470 B already. `EspNow::MAX_DATA` 250 -> 1470
+  (`ESP_NOW_MAX_DATA_LEN_V2`, `static_assert`ed): compile-time cap, for callers' buffers.
+- `start()` reads `esp_now_get_version()` (libespnow `g_mt_version` = 2 on 5.5.2). `sendBytes()` limit = 1470 B on
+  v2, 250 B on v1. Log: `ESP-NOW on (v2.0, 1470 B max)` (was `ESP-NOW on`).
+- Wi-Fi buffers (1600 B) already hold a 1470 B frame: no sdkconfig change.
+- Peer rate: every peer (broadcast included) gets `esp_now_set_peer_rate_config()` 11g 6 Mbps when added (was the
+  1 Mbps default). 1470 B: ~12 ms -> ~2 ms on air; ~5 dB less sensitive (shorter range). Failure: warning, 1 Mbps.
+  One constant (`PEER_RATE`, `EspNow.cpp`) to change it.
+- Send pacing: send-done callback (`on_send`) + binary semaphore. `sendBytes()` waits up to `EspNow::SEND_WAIT_MS`
+  (100 ms) for the previous frame, then sends anyway (no lockup on a lost callback). No wait from a listener (Wi-Fi
+  task runs both callbacks). Was: back-to-back sends returned false on `ESP_ERR_ESPNOW_NO_MEM`.
+- Over 250 B, the peer must be v2 (IDF >= 5.4); a v1 peer truncates to 250 B or drops the packet. Broadcasts to
+  unknown devices: keep <= 250 B.
+- No app sends through `EspNow` yet (Settings only toggles it). Not built. ESP toolchain syntax check OK:
+  `EspNow.cpp`, `Settings.cpp`.
+
+### ROM boot log off in sleep loops (`Settings`, `Podometer`)
+
+- Developer > "Enable ROM logging on boot" (`developer.rom_logging`, default on, saved in `.settings.json`).
+- Off: `Settings::romLogBeforeDeepSleep()` calls `esp_deep_sleep_disable_rom_logging()` right before the two
+  `esp_deep_sleep_start()` (Podometer ULP sleep; GPIO0 sleep only with the Smart Shutdown timer armed). Any other
+  sleep, or on: flag cleared (`RTC_CNTL_STORE4` bits 0/16, no IDF call for it).
+- The flag lasts across deep sleeps (IDF clock init keeps it); the ROM reads it on every deep-sleep wake, so the
+  button wake that ends a loop has no ROM log either. Full boot (`applyRomLogging()`): flag cleared.
+- Setting copied to `RTC_DATA_ATTR s_rom_log_quiet`: quick wakes do not load the SD config.
+- Fixed in the started code: `get_rom_logging_value()` returned `void`; the row icon `LV_STR_SYMBOL_ENVELOPE` (an enum,
+  int-to-pointer error with GCC 14) -> `LV_SYMBOL_ENVELOPE` in `Settings/ui/screens.c`; prototypes added to
+  `settings_ui_bridge.h`; switch mapped in `action_button_pressed()`.
+- Not built. ESP toolchain syntax check OK: `Settings.cpp`, `SettingsPower.cpp`, `Podometer.cpp`, `ui/screens.c`.
+
+### Sound component (`components/Sound`), Recorder / Sonometer / Settings on it
+
+- New shared component over the BSP's `esp_codec_dev` handles (ES7210 mics, ES8311 speaker, one duplex I2S port):
+  - mics: `setMicFormat()` / `getMicFormat()` (rate, 16/24/32 bits, 1 = MIC1 or 2 channels), `startMic()` /
+    `stopMic()`, `readMic()`; gain `Sound::MIC_GAIN_DB` (24 dB, as before); one user at a time.
+  - speaker (mono): `setSpeakerFormat()` / `getSpeakerFormat()`, `startSpeaker()` / `stopSpeaker()`, `writeSpeaker()`.
+  - `setVolume()` / `getVolume()`, on the fly.
+  - `playTune(tune, repeat)`: BEEP, DOUBLE_BEEP, TRIPLE_BEEP, LONG_BEEP, SUCCESS, FAILURE, NOTIFY, ALARM (siren),
+    WARBLE; generated on the `snd_tune` task (core 0), repeat 0 = until `stop()`.
+  - `playFile(path)`: WAV / MP3 via esp-audio-player (its task, core 0, priority 5 as before); stereo -> mono.
+  - `stop()`, `isPlaying()`. Last of stream / tune / file gets the speaker. Speaker closed (amp off) when idle,
+    after zeros over the DMA ring (tail played, no stale buffer loop).
+- Hardware limit (esp_codec_dev): speaker and mics running together need the same sample rate. Tunes follow the
+  mics' rate; a file or stream at another rate is refused.
+- Recorder: mics 44.1 kHz / 16-bit / stereo via `Sound` (downmix kept); playback `Sound::playFile()` / `stop()`.
+  Changes: the Play button now returns to "Play" at the end of a file (`isPlaying()`; the old path check never did);
+  a read error waits 10 ms instead of spinning; a recording is refused while the Sonometer holds the mics (no empty
+  WAV left). Secret recorder (ClockApp) goes through `Recorder::startRecording()`: same path.
+- Sonometer: mics 48 kHz / 32-bit / stereo via `Sound`; `static_assert` on `Sound::MIC_GAIN_DB`; `stopMic()` at
+  close (the speaker is no longer closed by it). Refused while the Recorder records (was: both reconfigured the
+  codec under each other).
+- Settings: `applyVolume()` -> `Sound::setVolume()`, also at boot (was: applied by the Recorder's codec init).
+- `bsp_extra` no longer used by any component (still in `components/`, can go).
+- Not built. ESP toolchain syntax check OK (also without `bsp_extra` / esp-audio-player include paths for the apps):
+  `Sound.cpp`, `Recorder.cpp`, `Sonometer.cpp`, `Settings.cpp`.
+
+### Sound: more file formats; updater tunes; File Explorer audio player
+
+- `Sound::playFile()` by extension:
+  - `.opus` / `.ogg` / `.oga` (Ogg Opus, mono / stereo), `.aac` (ADTS, HE-AAC on), `.m4a`, `.flac`, `.amr`
+    (NB / WB from its header): `esp_audio_codec` 2.2 (already in the tree through brookesia's GMF, now a
+    `Sound` dependency). Own Ogg page reader (the simple decoder has no Ogg container). Decoded on the `snd_dec`
+    task (core 0, priority 5, 24 KB stack in PSRAM, created on first use); 16-bit, stereo -> mono.
+  - `.mp3`, `.wav` and any other name: esp-audio-player, unchanged.
+  - Only these decoders are registered: Opus, AAC, FLAC, AMR-NB, AMR-WB, M4A parser. Flash grows (not measured:
+    whole library ~0.93 MB code, the OTA slot had ~1.45 MB free).
+  - Opus decodes at the mics' rate while they run (8 / 12 / 16 / 24 / 48 kHz), else 48 kHz; Opus pre-skip dropped.
+  - New `Sound::canPlay(path)`. `stop()` / `isPlaying()` cover decoded files.
+- Updater (`SettingsUpgrade.cpp`): `Tune::SUCCESS` on "Up to date", on the install prompt (downloaded and
+  verified) and on "Update installed"; `Tune::FAILURE` on every error box (Wi-Fi, check, refused, SD, download,
+  verification, install, time sync busy). Progress boxes and "Update cancelled": silent.
+- File Explorer (`ui/screens.c`, `FileExplorer.cpp`, new `file_explorer_bridge.h`): audio files get the audio
+  icon; a tap opens a page (name, size) that starts playing at once, Play / Stop button ("Cannot play" if refused),
+  back to Play at the end (250 ms poll). Swiping the viewer up or closing the app stops it; going home keeps it
+  playing. `FileExplorer_info()` now returns its hint label.
+- Not built. Syntax check OK: `Sound.cpp` (also with missing-initializer warnings), `SettingsUpgrade.cpp`,
+  `FileExplorer.cpp`, `ui/screens.c`, `Recorder.cpp`, `Sonometer.cpp`, `Settings.cpp`. `update_eez.py` leaves
+  `screens.c` unchanged.
+
+### Sound: RTTTL ringtones, up to 4 channels (`rtttl.cpp|hpp`, `Sound.cpp|hpp`)
+
+- `Sound::playRtttl(file, repeat = 1)`: a name without a leading `/` is read from `/sdcard/rtttl/` (`.rtttl` tried
+  when it has no extension). The first 4 non-empty lines are 4 channels, played together; later lines ignored.
+  Every line must be valid, else nothing plays (log: file, line, column, reason). UTF-8 BOM, CRLF, blank lines OK.
+- Parser: `name:d=..,o=..,b=..:notes`; defaults d=4, o=6, b=63 (d 1..64, o 1..8, b 1..1200; other keys such as
+  RTX `l=` / `s=` ignored). Notes `[duration]letter[#|_][.][octave][.]`, a..g, h = b, p = pause, case-insensitive.
+  Each channel has its own defaults and tempo; note times computed exactly from the channel start (no drift).
+- Mixer (`rtttl::Renderer`): band-limited square voices (harmonics up to the 7th, below 0.45 x rate), 4 ms fade per
+  note, level split between the channels (no clipping). Same rate as the tunes (16 kHz, the mics' rate while they
+  run), on the `snd_tune` task: `stop()`, `isPlaying()`, takeover by stream / tune / file as for tunes. Repeats
+  500 ms apart, 0 = until `stop()`.
+- `playFile()` / `canPlay()`: `.rtttl` added, so the File Explorer plays ringtones too.
+- Not built. Syntax check OK (`Sound.cpp`, `rtttl.cpp`, also with missing-initializer warnings). Host test of
+  `rtttl.cpp` (stub BSP / log): parsing, errors, durations (4-channel file 4.000 s), pitch (A4 440.00 Hz, C7
+  2093.00 Hz), peak below the level, BOM / CRLF / 5th line ignored.
+
 ## 5. What to do now
 
 1. `idf.py build` (full build, link untested by me).

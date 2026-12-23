@@ -48,6 +48,8 @@ idf_component_register(
         FileExplorer
         Calculator
         TVRemote
+        WalkieTalkie
+        Alerter
 
 )
 

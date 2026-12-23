@@ -15,9 +15,9 @@
 #include "Ble.hpp"
 #include "Config.hpp"
 #include "EspNow.hpp"
+#include "Sound.hpp"
 #include "Wifi.hpp"
 #include "bsp/esp-bsp.h"
-#include "bsp_board_extra.h"
 #include "cJSON.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -82,6 +82,7 @@ static constexpr const char *IP_LABEL_PREFIX
 static constexpr const char *ROW_BLUETOOTH			 = "Enable Bluetooth";
 static constexpr const char *ROW_ESPNOW					 = "Enable ESP-Now";
 static constexpr const char *ROW_PERF_COUNTER		 = "Enable Performance counter";
+static constexpr const char *ROW_ROM_LOGGING		 = "Enable ROM logging on boot";
 static constexpr const char *ROW_FULL_REFRESH		 = "Enable Full Refresh";
 static constexpr const char *ROW_BATTERY_PERCENT = "Display percentage";
 
@@ -215,6 +216,11 @@ void set_developer_performance_value(bool value) {
 	Settings::applyPerformanceCounter();
 }
 
+bool get_rom_logging_value(void) { return Settings::cfg.developer.rom_logging; }
+void set_rom_logging_value(bool v) {
+	Settings::cfg.developer.rom_logging = v;
+	Settings::applyRomLogging();
+}
 const char *get_version_value(const char *prefix, const char *suffix) {
 	// static: the generated UI keeps the returned pointer (label text),
 	// a stack buffer here was a dangling pointer (-Wreturn-local-addr).
@@ -269,6 +275,8 @@ void action_button_pressed(lv_event_t *e) {
 			set_espnow_value(on);
 		else if (strcmp(name, ROW_PERF_COUNTER) == 0)
 			set_developer_performance_value(on);
+		else if (strcmp(name, ROW_ROM_LOGGING) == 0)
+			set_rom_logging_value(on);
 		else if (strcmp(name, ROW_FULL_REFRESH) == 0)
 			set_full_refresh_value(on);
 		else if (strcmp(name, ROW_BATTERY_PERCENT) == 0)
@@ -889,9 +897,12 @@ namespace esp_brookesia::apps {
 				strcpy(cfg.time.ntp_server, d.time.ntp_server);
 			}
 			cJSON *dev = cJSON_GetObjectItem(root, "developer");
-			if (cJSON_IsObject(dev))
+			if (cJSON_IsObject(dev)) {
 				cfg.developer.performance_counter = apps::Config::getBool(
 						dev, "performance_counter", d.developer.performance_counter);
+				cfg.developer.rom_logging = apps::Config::getBool(
+						dev, "rom_logging", d.developer.rom_logging);
+			}
 			cJSON *apps = cJSON_GetObjectItem(root, "apps");
 			appsFromJson(cJSON_IsObject(apps) ? apps : nullptr);
 		}
@@ -966,9 +977,10 @@ namespace esp_brookesia::apps {
 		cJSON_AddStringToObject(tm_obj, "timezone", cfg.time.timezone);
 		cJSON_AddStringToObject(tm_obj, "posix", cfg.time.posix);
 		cJSON_AddStringToObject(tm_obj, "ntp_server", cfg.time.ntp_server);
+		cJSON *dev_obj = cJSON_AddObjectToObject(root, "developer");
 		cJSON_AddBoolToObject(
-				cJSON_AddObjectToObject(root, "developer"), "performance_counter",
-				cfg.developer.performance_counter);
+				dev_obj, "performance_counter", cfg.developer.performance_counter);
+		cJSON_AddBoolToObject(dev_obj, "rom_logging", cfg.developer.rom_logging);
 		appsToJson(cJSON_AddObjectToObject(root, "apps"));
 
 		char *out = cJSON_Print(j);	 // pretty-printed
@@ -1070,11 +1082,7 @@ namespace esp_brookesia::apps {
 		return pct;
 	}
 
-	void Settings::applyVolume() {
-		if (!bsp_extra_codec_is_init())
-			return;	 // Recorder brings the codec up lazily
-		bsp_extra_codec_volume_set(cfg.audio.volume, nullptr);
-	}
+	void Settings::applyVolume() { Sound::setVolume(cfg.audio.volume); }
 
 	void Settings::setVolume(int volume) {
 		if (volume < 0) volume = 0;
@@ -1315,6 +1323,8 @@ namespace esp_brookesia::apps {
 		// Performance counter visibility from the saved config (hidden by default).
 		applyPerformanceCounter();
 		applyFullRefresh();
+		applyRomLogging();
+		applyVolume();	// Sound keeps it for every later playback
 
 		// Status bar: Wi-Fi icon visibility, battery percentage, clock position.
 		refreshWifiIcon();

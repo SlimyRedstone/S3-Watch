@@ -57,6 +57,19 @@
  * less average current than the 50 Hz the foreground task polls at. */
 #define POD_ULP_PERIOD_US 50000
 
+/* ---- Walk gate (Goertzel) ----
+ * Awake detector, and the ULP with POD_ULP_WALK_GATE (ulp/main.c).
+ * Peaks are held per window. A window passes when its strongest bin lies in
+ * the walking band and holds, with its strongest neighbour, at least
+ * POD_WALK_RATIO_PCT % of the window's energy. Held peaks count once
+ * POD_WALK_WINDOWS windows in a row pass, then as long as they pass.
+ * Bin k = k cycles per window = k * 1000 / POD_WALK_WINDOW_MS Hz. */
+#define POD_WALK_WINDOW_MS 3200
+#define POD_WALK_BIN_MIN	 3	/* 0.94 Hz */
+#define POD_WALK_BIN_MAX	 11 /* 3.44 Hz */
+#define POD_WALK_RATIO_PCT 25
+#define POD_WALK_WINDOWS	 2
+
 /* Half-bit delay for the bit-banged I2C, in ULP cycles. The ULP RISC-V
  * runs at 17.5 MHz, so 88 cycles ~= 5 us -> ~100 kHz SCL. */
 #define POD_I2C_HALF_CYCLES 88

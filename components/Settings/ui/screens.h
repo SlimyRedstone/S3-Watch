@@ -20,9 +20,9 @@ typedef enum {
 
 typedef struct _objects_t {
     lv_obj_t *main;
-} objects_t;
+} Settings_objects_t;
 
-extern objects_t Settings_objects;
+extern Settings_objects_t Settings_objects;
 
 enum ScreensEnum {
     SCREEN_ID_MAIN = 1,

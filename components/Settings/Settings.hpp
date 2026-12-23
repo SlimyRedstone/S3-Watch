@@ -35,7 +35,7 @@
  *       "battery":   { "show_percentage" },
  *       "upgrade":   { "enabled", "src_url" },
  *       "time":      { "timezone", "posix" (POSIX TZ strings, posix used when set), "ntp_server" },
- *       "developer": { "performance_counter" },
+ *       "developer": { "performance_counter", "rom_logging" },
  *       "apps":      { "unloaded": ["Sonometer", "RemoteNow"] } } }
  */
 #pragma once
@@ -124,7 +124,10 @@ public:
             char posix[64]      = "";                           // "posix": wins over timezone when set
             char ntp_server[64] = SETTINGS_DEFAULT_NTP_SERVER;  // "Update Time and RTC" button
         } time;
-        struct Developer { bool performance_counter = false; } developer;
+        struct Developer { 
+            bool performance_counter = false;
+            bool rom_logging = true;
+        } developer;
         struct Apps {
             // Registered apps main.cpp does not create at boot (Settings > Apps).
             // Names not registered (app removed from the firmware) are kept.
@@ -172,8 +175,7 @@ public:
     static void applyBrightness();                     // = setPanelBrightness(cfg.display.brightness)
     static int  lightSleepBrightnessPercent();         // cfg.display.light_sleep_brightness (1..255) -> 1..100
 
-    // Speaker volume -> codec, if the codec has been brought up (Recorder
-    // does that lazily). No-op otherwise; the codec init reads cfg itself.
+    // Speaker volume -> Sound (kept, applied at once while playing).
     static void applyVolume();
     static void setVolume(int volume);                 // cfg + apply + saveLater()
 
@@ -202,6 +204,10 @@ public:
     // at display creation (CONFIG_LV_USE_PERF_MONITOR); hidden, its refresh
     // timer is paused too. Needs the LVGL lock (LVGL task or LvLockGuard).
     static void applyPerformanceCounter();
+
+    // Developer > "Enable ROM logging on boot" (cfg.developer.rom_logging), copied to RTC memory: the
+    // sleep-loop wakes do not load the config. Full boot: ROM log back on until the next deep sleep.
+    static void applyRomLogging();
 
     // Display refresh per cfg.display.full_refresh. On: every invalidated area
     // is widened to the whole screen, so each refresh redraws and sends the
@@ -410,6 +416,10 @@ public:
     // who: the path that sleeps again on that wake.
     static void smartShutdownArm(Sleeper who);
     static bool wokeFromSmartShutdownTimer(Sleeper who);
+    // Right before esp_deep_sleep_start(), who: as smartShutdownArm(). rom_logging off and a sleep loop
+    // (ULP, or BUTTON with the Smart Shutdown timer armed): no ROM log on the next wake, whatever wakes
+    // it (button included). Else ROM log on.
+    static void romLogBeforeDeepSleep(Sleeper who);
     // Due and on battery: power-off, no return. Else returns (next arm: 1 h).
     static void smartShutdownIfDue();
     // app_main, after Podometer::handleUlpWakeAndSleep(). Timer wake from the GPIO0 deep

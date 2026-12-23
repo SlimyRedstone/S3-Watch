@@ -12,7 +12,7 @@ idf_component_register(
         ${CMAKE_CURRENT_LIST_DIR}
         ${CMAKE_CURRENT_LIST_DIR}/ui
         ${CMAKE_CURRENT_LIST_DIR}/icon
-    REQUIRES driver esp_hw_support esp_timer XPowersLib json fatfs bsp_extra Screen
+    REQUIRES driver esp_hw_support esp_timer XPowersLib json fatfs Sound Screen
              UserButton                                           # click, power key, sleep / wake-up (SettingsPower.cpp)
              mbedtls esp_netif pthread                            # SHA-256, SNTP, worker threads
              app_update                                           # firmware install: esp_ota_* (SettingsUpgrade.cpp)

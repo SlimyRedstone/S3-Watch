@@ -17,7 +17,7 @@
 #include <unistd.h>
 
 #include "bsp/esp-bsp.h"
-#include "bsp_board_extra.h"
+#include "Sound.hpp"
 #include "Settings.hpp"   // persisted speaker volume
 #include "esp_dsp.h"
 #include "esp_heap_caps.h"
@@ -45,6 +45,8 @@ LV_IMG_DECLARE(recorder_icon);
 // State + buffers
 // ---------------------------------------------------------------------------
 namespace {
+
+	using esp_brookesia::apps::Sound;
 
 #define REC_DIR			"/sdcard/recordings"
 #define SAMPLE_RATE 44100
@@ -212,10 +214,10 @@ namespace {
 		uint32_t skip = s_skip_samples;
 
 		while (s_recording) {
-			size_t bytes_read = 0;
-			if (bsp_extra_i2s_read(
-							raw, FFT_N * 2 * sizeof(int16_t), &bytes_read, pdMS_TO_TICKS(200))
-					!= ESP_OK) {
+			const size_t bytes_read
+					= Sound::readMic(raw, FFT_N * 2 * sizeof(int16_t));
+			if (bytes_read == 0) {
+				vTaskDelay(pdMS_TO_TICKS(10));	// no busy loop on a read error
 				continue;
 			}
 			int frames = bytes_read / (2 * sizeof(int16_t));
@@ -288,6 +290,11 @@ namespace {
 			return false;
 		}
 
+		if (!Sound::setMicFormat({ SAMPLE_RATE, 16, 2 }) || !Sound::startMic()) {
+			free_rec_buffers();	 // mics in use (Sonometer) or codec error
+			return false;
+		}
+
 		mkdir(REC_DIR, 0775);
 
 		char path[160];
@@ -302,6 +309,7 @@ namespace {
 
 		s_wav = fopen(path, "wb");
 		if (!s_wav) {
+			Sound::stopMic();
 			free_rec_buffers();
 			return false;
 		}
@@ -312,8 +320,6 @@ namespace {
 		s_ring_tail		 = 0;
 		s_rec_start_us = esp_timer_get_time();
 		s_last_block_us = 0;
-
-		bsp_extra_codec_set_fs(SAMPLE_RATE, 16, I2S_SLOT_MODE_STEREO);
 
 		s_recording = true;
 		s_capturing = true;
@@ -344,6 +350,7 @@ namespace {
 			esp_brookesia::apps::Settings::capCpuFrequency(0);
 		}
 		while (s_rec_task != nullptr) vTaskDelay(pdMS_TO_TICKS(10));
+		Sound::stopMic();
 		s_capturing = false;	 // rec_task never started
 		while (s_writer_task != nullptr) vTaskDelay(pdMS_TO_TICKS(10));
 		s_spectrum = true;   // after the task: the next recording's default
@@ -505,7 +512,7 @@ namespace {
 				lv_led_set_brightness(Recorder_objects.record_led, 0);
 		}
 
-		if (s_playing && !bsp_extra_player_is_playing_by_path(s_selected_path)) {
+		if (s_playing && !Sound::isPlaying()) {
 			s_playing = false;
 			set_var_play_button_text("Play");
 		}
@@ -535,9 +542,6 @@ namespace {
 		if (s_audio_inited) return;
 		dsps_fft2r_init_fc32(NULL, CONFIG_DSP_MAX_FFT_SIZE);
 		dsps_wind_hann_f32(s_fft_wind, FFT_N);
-		bsp_extra_codec_init();
-		bsp_extra_player_init();
-		bsp_extra_codec_volume_set(esp_brookesia::apps::Settings::cfg.audio.volume, NULL);
 		s_audio_inited = true;
 	}
 
@@ -563,13 +567,12 @@ void action_play_button_pressed(lv_event_t *e) {
 	if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
 	if (!s_playing) {
 		if (s_selected_path[0] == 0 || !sd_ready()) return;
-		bsp_extra_codec_set_fs(SAMPLE_RATE, 16, I2S_SLOT_MODE_STEREO);
-		if (bsp_extra_player_play_file(s_selected_path) == ESP_OK) {
+		if (Sound::playFile(s_selected_path)) {
 			s_playing = true;
 			set_var_play_button_text("Stop");
 		}
 	} else {
-		bsp_extra_codec_dev_stop();
+		Sound::stop();
 		s_playing = false;
 		set_var_play_button_text("Play");
 	}
@@ -681,7 +684,7 @@ namespace esp_brookesia::apps {
 	bool Recorder::close() {
 		if (s_recording) stop_recording();
 		if (s_playing) {
-			bsp_extra_codec_dev_stop();
+			Sound::stop();
 			s_playing = false;
 		}
 		// Screens deleted after this: no dangling pointers for startRecording() / stopRecording().

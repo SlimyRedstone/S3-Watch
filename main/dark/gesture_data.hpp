@@ -23,7 +23,7 @@ constexpr Gesture::IndicatorBarData STYLESHEET_410_502_DARK_GESTURE_LEFT_RIGHT_I
     },
     .animation = {
         .scale_back_path_type = gui::StyleAnimation::ANIM_PATH_TYPE_BOUNCE,
-        .scale_back_time_ms = 500,
+        .scale_back_time_ms = 200,
     },
 };
 

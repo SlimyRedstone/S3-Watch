@@ -25,7 +25,7 @@ typedef struct {
     lv_obj_t *obj;
     char symbol[16];
     
-} menu_section;
+} Settings_menu_section;
 
 
 #ifdef __cplusplus

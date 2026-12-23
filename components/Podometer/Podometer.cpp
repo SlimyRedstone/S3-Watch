@@ -333,11 +333,11 @@ namespace {
 		return (thr < 0.05f) ? 0.05f : thr;
 	}
 
-	static bool detect_step(float ax, float ay, float az) {
+	static bool detect_step(float ax, float ay, float az, float &residual) {
 		float mag = sqrtf(ax * ax + ay * ay + az * az);
 		// Slow baseline: ~5 s time constant at 50 Hz
 		s_baseline = 0.98f * s_baseline + 0.02f * mag;
-		float residual = mag - s_baseline;
+		residual	 = mag - s_baseline;
 
 		int64_t now = esp_timer_get_time();
 		if ((now - s_last_step_us) < 250000) return false;   // 4 Hz max step rate
@@ -347,6 +347,103 @@ namespace {
 			return true;
 		}
 		return false;
+	}
+
+	// ---- Walk gate (Goertzel, POD_WALK_* in pod_ulp_shared.h) ----
+	// Same test as the ULP: a window's peaks count once POD_WALK_WINDOWS
+	// windows in a row show a periodic motion in the walking band.
+	static constexpr int IMU_PERIOD_MS = 20;
+	static constexpr int WALK_N				 = POD_WALK_WINDOW_MS / IMU_PERIOD_MS;
+	// One extra bin each side of the band: a peak there is outside it.
+	static constexpr int WALK_K0	 = POD_WALK_BIN_MIN - 1;
+	static constexpr int WALK_BINS = POD_WALK_BIN_MAX - POD_WALK_BIN_MIN + 3;
+
+	struct WalkGate {
+		float coef[WALK_BINS];
+		float s1[WALK_BINS];
+		float s2[WALK_BINS];
+		float sum;
+		float sumsq;
+		int n;
+		int32_t pending;	// peaks of the current window
+		int32_t held;			// peaks of passing windows, not a walk yet
+		int streak;				// passing windows in a row
+	};
+	static WalkGate s_walk;
+
+	static void walk_reset() {
+		s_walk = {};
+		for (int i = 0; i < WALK_BINS; i++) {
+			s_walk.coef[i] = 2.0f * cosf(2.0f * (float)M_PI * (WALK_K0 + i) / WALK_N);
+		}
+	}
+
+	static void walk_window_reset() {
+		for (int i = 0; i < WALK_BINS; i++) {
+			s_walk.s1[i] = 0.0f;
+			s_walk.s2[i] = 0.0f;
+		}
+		s_walk.sum		 = 0.0f;
+		s_walk.sumsq	 = 0.0f;
+		s_walk.n			 = 0;
+		s_walk.pending = 0;
+	}
+
+	// Strongest bin inside the band, holding with its strongest neighbour
+	// POD_WALK_RATIO_PCT % of the window's energy.
+	static bool walk_periodic() {
+		float p[WALK_BINS];
+		int best = 0;
+		for (int i = 0; i < WALK_BINS; i++) {
+			const float s1 = s_walk.s1[i];
+			const float s2 = s_walk.s2[i];
+			p[i]					 = s1 * s1 + s2 * s2 - s_walk.coef[i] * s1 * s2;
+			if (p[i] > p[best]) best = i;
+		}
+		if (best == 0 || best == WALK_BINS - 1) return false;
+
+		const float peak = p[best] + fmaxf(p[best - 1], p[best + 1]);
+		// N * the window's energy, its mean removed.
+		const float energy = WALK_N * s_walk.sumsq - s_walk.sum * s_walk.sum;
+		return energy > 0.0f && 200.0f * peak >= POD_WALK_RATIO_PCT * energy;
+	}
+
+	// One residual sample. Returns the peaks to count, at the end of a window.
+	static int32_t walk_add(float x, bool peak) {
+		if (peak) s_walk.pending++;
+		for (int i = 0; i < WALK_BINS; i++) {
+			const float s0 = x + s_walk.coef[i] * s_walk.s1[i] - s_walk.s2[i];
+			s_walk.s2[i]	 = s_walk.s1[i];
+			s_walk.s1[i]	 = s0;
+		}
+		s_walk.sum += x;
+		s_walk.sumsq += x * x;
+		if (++s_walk.n < WALK_N) return 0;
+
+		int32_t steps = 0;
+		if (!walk_periodic()) {
+			s_walk.streak = 0;
+			s_walk.held		= 0;
+		} else if (++s_walk.streak < POD_WALK_WINDOWS) {
+			s_walk.held += s_walk.pending;
+		} else {
+			s_walk.streak = POD_WALK_WINDOWS;
+			steps					= s_walk.held + s_walk.pending;
+			s_walk.held		= 0;
+		}
+		walk_window_reset();
+		return steps;
+	}
+
+	// Peaks of the unfinished window, counted if a walk is going on.
+	static int32_t walk_tail() {
+		return (s_walk.streak >= POD_WALK_WINDOWS) ? s_walk.pending : 0;
+	}
+
+	static void count_steps(int32_t n) {
+		s_steps_today = s_steps_today + n;
+		s_unflushed		= s_unflushed + n;
+		for (int32_t i = 0; i < n; i++) log_step();
 	}
 
 	// ---- UI update (async, safe from non-LV task) ----
@@ -427,6 +524,9 @@ namespace {
 		// 6 minutes of brisk walking.
 		constexpr int32_t FLUSH_THRESHOLD = 500;
 
+		walk_reset();
+		// Fixed rate: the walk gate's bins assume evenly spaced samples.
+		TickType_t last_wake = xTaskGetTickCount();
 		while (!s_imu_stop) {
 			if (--housekeeping <= 0) {
 				housekeeping = 50;	// ~1 s at 50 Hz
@@ -441,17 +541,19 @@ namespace {
 
 			Imu::Axes g;
 			if (Imu::readAccel(g)) {
-				if (detect_step(g.x, g.y, g.z)) {
-					s_steps_today++;
-					s_unflushed++;
-					log_step();
+				float residual;
+				const bool peak			= detect_step(g.x, g.y, g.z, residual);
+				const int32_t steps = walk_add(residual, peak);
+				if (steps > 0) {
+					count_steps(steps);
 					if (s_unflushed >= FLUSH_THRESHOLD) commit_steps(0);
 				}
 			}
-			vTaskDelay(pdMS_TO_TICKS(20));	// ~50 Hz
+			vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(IMU_PERIOD_MS));	// 50 Hz
 		}
 
 		// Do not lose the tail of the walk on the way out.
+		count_steps(walk_tail());
 		commit_steps(0);
 		finalize_csv();
 		s_imu_task = nullptr;
@@ -552,7 +654,7 @@ namespace {
 	// Load (once) and start the ULP. Detector state in RTC memory is
 	// preserved across sleeps; only the tuning parameters are refreshed, so
 	// changing the sensitivity slider takes effect on the next sleep.
-	static esp_err_t start_ulp()
+	static esp_err_t start_ulp(bool resume)
 	{
 		if (s_ulp_loaded != POD_MAGIC) {
 			esp_err_t err = ulp_riscv_load_binary(
@@ -569,6 +671,8 @@ namespace {
 #endif
 			s_ulp_loaded = POD_MAGIC;
 		}
+		// Resume (ULP batch wake): the walk window goes on. Else it is stale.
+		if (!resume) ulp_restart = 1;
 
 		ulp_batch_target = POD_BATCH_TARGET;
 #if POD_ULP_MODE == POD_ULP_MODE_I2C
@@ -605,7 +709,7 @@ namespace {
 #endif
 	}
 
-	static void enter_deep_sleep_internal()
+	static void enter_deep_sleep_internal(bool resume = false)
 	{
 		// Mark "wake to podometer" before we sleep.
 		s_pod_rtc_magic = POD_MAGIC;
@@ -637,7 +741,7 @@ namespace {
 		// Now hand the pins over and start counting. Kept as late as possible so
 		// the window where other tasks can collide with the RTC-muxed bus is
 		// only the few microseconds before the core stops.
-		esp_err_t err = start_ulp();
+		esp_err_t err = start_ulp(resume);
 		if (err != ESP_OK) {
 			ESP_UTILS_LOGE("ULP start failed (%s) - steps will not be counted "
 										 "during sleep", esp_err_to_name(err));
@@ -657,6 +761,9 @@ namespace {
 		ESP_UTILS_LOGI("Podometer: deep sleep, ULP counting INT1 edges");
 #endif
 
+		// ULP batch wakes: a sleep loop.
+		esp_brookesia::apps::Settings::romLogBeforeDeepSleep(
+				esp_brookesia::apps::Settings::SLEEPER_ULP);
 		esp_deep_sleep_start();
 		// Not reached.
 	}
@@ -1076,7 +1183,7 @@ namespace esp_brookesia::apps {
 
 		ESP_UTILS_LOGI("%s, returning to sleep without waking the screen",
 			ss_timer ? "Smart Shutdown not due" : "ULP batch folded in");
-		enter_deep_sleep_internal();	// does not return
+		enter_deep_sleep_internal(true);	// does not return
 		return true;
 	}
 

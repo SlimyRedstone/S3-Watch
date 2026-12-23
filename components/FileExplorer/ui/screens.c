@@ -14,6 +14,7 @@
 #include <strings.h>
 
 #include "settings_ui_bridge.h"   // set_wallpaper_from_file()
+#include "file_explorer_bridge.h" // audio playback (Sound component)
 
 FileExplorer_objects_t FileExplorer_objects;
 
@@ -43,6 +44,8 @@ lv_obj_t *FileExplorer_tick_value_change_obj;
 #define FE_FLICK_MIN        24
 #define FE_SLIDE_MS         160
 #define FE_PRELOAD_IDLE_MS  400             // untouched this long: next / previous picture decoded
+#define FE_AUDIO_POLL_MS    250             // end of the file: button back to "Play"
+#define FE_AUDIO_BTN_W      220
 
 enum { FE_PREV, FE_CUR, FE_NEXT, FE_PAGES };
 enum { FE_TOUCH_PENDING, FE_TOUCH_SLIDE, FE_TOUCH_CLOSE, FE_TOUCH_IGNORED };
@@ -116,6 +119,8 @@ static void FileExplorer_tidy(lv_obj_t *table, bool root) {
         if (copy == NULL) continue;
         if (FileExplorer_kind != FE_KIND_DIR && FileExplorer_is_picture(name)) {
             memcpy(copy, LV_SYMBOL_IMAGE, sizeof(LV_SYMBOL_IMAGE) - 1);   // .jpeg had the plain file icon
+        } else if (FileExplorer_kind != FE_KIND_DIR && FileExplorer_audio_supported(name)) {
+            memcpy(copy, LV_SYMBOL_AUDIO, sizeof(LV_SYMBOL_AUDIO) - 1);   // .opus, .flac... had the plain file icon
         }
         rows[count].text = copy;
         rows[count].kind = FileExplorer_kind;
@@ -266,8 +271,8 @@ static void FileExplorer_wallpaper_button(lv_obj_t *page, lv_obj_t *below, FileE
     lv_obj_align_to(btn, below, LV_ALIGN_OUT_TOP_MID, 0, -12);
 }
 
-// wallpaper: picture offered as the wallpaper, NULL: none
-static void FileExplorer_info(lv_obj_t *page, const char *name, const char *details, FileExplorer_page_t *wallpaper) {
+// wallpaper: picture offered as the wallpaper, NULL: none. Returns the "Swipe up" hint.
+static lv_obj_t *FileExplorer_info(lv_obj_t *page, const char *name, const char *details, FileExplorer_page_t *wallpaper) {
     lv_obj_t *label = FileExplorer_viewer_text(page, "");
     lv_label_set_text_fmt(label, "%s\n\n%s", name, details);
 
@@ -277,6 +282,7 @@ static void FileExplorer_info(lv_obj_t *page, const char *name, const char *deta
     lv_obj_set_style_text_color(hint, lv_color_hex(0x808080), 0);
     lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -24);
     if (wallpaper != NULL) FileExplorer_wallpaper_button(page, hint, wallpaper);
+    return hint;
 }
 
 // Decoded once into a canvas: the image cache is off (CONFIG_LV_CACHE_DEF_SIZE=0), a file source would be decoded
@@ -528,6 +534,80 @@ static void FileExplorer_size_text(const char *path, char *out, size_t len) {
     }
 }
 
+//
+// Audio: plays as its page opens (Sound component), stops when the viewer or the app closes.
+//
+
+static lv_obj_t   *FileExplorer_audio_label;  // play / stop button text, NULL: no audio page
+static lv_timer_t *FileExplorer_audio_timer;
+static bool        FileExplorer_audio_on;     // started here, end not seen yet
+static char        FileExplorer_audio_path[LV_FILE_EXPLORER_PATH_MAX_LEN + 16];   // fopen() path
+
+static void FileExplorer_audio_show(bool on) {
+    FileExplorer_audio_on = on;
+    lv_label_set_text(FileExplorer_audio_label, on ? LV_SYMBOL_STOP "  Stop" : LV_SYMBOL_PLAY "  Play");
+}
+
+static void FileExplorer_audio_start(void) {
+    if (FileExplorer_audio_play(FileExplorer_audio_path)) {
+        FileExplorer_audio_show(true);
+        return;
+    }
+    FileExplorer_audio_on = false;
+    lv_label_set_text(FileExplorer_audio_label, LV_SYMBOL_WARNING "  Cannot play");
+}
+
+static void FileExplorer_audio_clicked(lv_event_t *e) {
+    LV_UNUSED(e);
+    if (!FileExplorer_audio_on) {
+        FileExplorer_audio_start();
+        return;
+    }
+    FileExplorer_audio_stop();
+    FileExplorer_audio_show(false);
+}
+
+static void FileExplorer_audio_poll(lv_timer_t *t) {
+    LV_UNUSED(t);
+    if (FileExplorer_audio_on && !FileExplorer_audio_playing()) FileExplorer_audio_show(false);
+}
+
+// Button deleted with the viewer, or with the screen when the app closes.
+static void FileExplorer_audio_deleted(lv_event_t *e) {
+    if (lv_event_get_user_data(e) != FileExplorer_audio_label) return;   // older page, deleted late
+    if (FileExplorer_audio_timer != NULL) {
+        lv_timer_delete(FileExplorer_audio_timer);
+        FileExplorer_audio_timer = NULL;
+    }
+    if (FileExplorer_audio_on && FileExplorer_audio_playing()) FileExplorer_audio_stop();
+    FileExplorer_audio_on = false;
+    FileExplorer_audio_label = NULL;
+}
+
+// path: "S:/dir/a.mp3"
+static void FileExplorer_audio_page(lv_obj_t *page, const char *path, const char *name) {
+    char details[48];
+    FileExplorer_size_text(path, details, sizeof(details));
+    lv_obj_t *hint = FileExplorer_info(page, name, details, NULL);
+
+    lv_obj_t *btn = lv_button_create(page);   // not bubbled: its touches do not move the viewer
+    lv_obj_set_width(btn, FE_AUDIO_BTN_W);
+    lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_ver(btn, 10, 0);
+    FileExplorer_audio_label = lv_label_create(btn);
+    lv_obj_set_style_text_font(FileExplorer_audio_label, &lv_font_montserrat_18, 0);
+    lv_obj_center(FileExplorer_audio_label);
+    lv_obj_add_event_cb(btn, FileExplorer_audio_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(btn, FileExplorer_audio_deleted, LV_EVENT_DELETE, FileExplorer_audio_label);
+    lv_obj_align_to(btn, hint, LV_ALIGN_OUT_TOP_MID, 0, -12);
+
+    lv_snprintf(FileExplorer_audio_path, sizeof(FileExplorer_audio_path), "%s%s", LV_FS_STDIO_PATH,
+                path + strlen(FE_ROOT));
+    FileExplorer_audio_start();
+    if (FileExplorer_audio_timer != NULL) lv_timer_delete(FileExplorer_audio_timer);   // older page not deleted yet
+    FileExplorer_audio_timer = lv_timer_create(FileExplorer_audio_poll, FE_AUDIO_POLL_MS, NULL);
+}
+
 // row: in the file table
 static void FileExplorer_show_file(const char *path, const char *name, uint32_t row) {
     FileExplorer_viewer_open();
@@ -542,6 +622,11 @@ static void FileExplorer_show_file(const char *path, const char *name, uint32_t 
             FileExplorer_place(0);
             return;
         }
+    }
+    if (FileExplorer_audio_supported(name)) {
+        FileExplorer_pages[FE_CUR] = FileExplorer_page_create();
+        FileExplorer_audio_page(FileExplorer_pages[FE_CUR], path, name);
+        return;
     }
     char text[96];
     if (FileExplorer_is_picture(name)) {

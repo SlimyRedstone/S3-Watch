@@ -1,0 +1,7 @@
+version: 0.1.0
+dependencies:
+  waveshare/esp32_s3_touch_amoled_2_06: "*"   # codecs, I2S (esp_codec_dev)
+  chmorgan/esp-audio-player:
+    version: "1.0.*"                         # WAV / MP3 files
+  espressif/esp_audio_codec:
+    version: "~2.2"                          # Opus, AAC, M4A, FLAC, AMR files

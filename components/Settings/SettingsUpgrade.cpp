@@ -37,10 +37,14 @@
  * Network, SD and hash work runs on a short-lived pthread (stack in PSRAM: it
  * never touches the SPI flash), so the LVGL task stays responsive. Message
  * boxes are created under the LVGL lock from that thread.
+ *
+ * Sound::Tune::SUCCESS: up to date, install prompt (step 6), installed.
+ * Sound::Tune::FAILURE: every error box. Cancel and progress boxes: silent.
  */
 #include "Settings.hpp"
 #include "SettingsDialog.hpp"
 #include "Config.hpp"
+#include "Sound.hpp"
 #include "Wifi.hpp"
 
 #include <atomic>
@@ -106,6 +110,19 @@ void ui_message(const char *title, const char *text)
 void ui_progress(const char *text, int percent)
 {
     dialog::progress(text, percent);
+}
+
+// Outcome boxes: with a tune, the watch is often not looked at meanwhile.
+void ui_success(const char *title, const char *text)
+{
+    ui_message(title, text);
+    Sound::playTune(Sound::Tune::SUCCESS);
+}
+
+void ui_failure(const char *title, const char *text)
+{
+    ui_message(title, text);
+    Sound::playTune(Sound::Tune::FAILURE);
 }
 
 int percent_of(int64_t done, int64_t total)
@@ -449,11 +466,12 @@ void install_task(void *)
         Settings::save();                             // a change still waiting for its debounce timer
         snprintf(text, sizeof(text), "Firmware %s installed.\nRestarting...", s_install.tag);
         ui_box("Update installed", text, 0);
+        Sound::playTune(Sound::Tune::SUCCESS);
         vTaskDelay(pdMS_TO_TICKS(RESTART_DELAY_MS));
         esp_restart();
     }
     snprintf(text, sizeof(text), "%s\n\nThe current firmware (%s) is unchanged.", err, Settings::getVersionText());
-    ui_message("Install failed", text);
+    ui_failure("Install failed", text);
     s_busy = false;
     vTaskDelete(nullptr);
 }
@@ -469,7 +487,7 @@ void install_confirmed()
     ui_box("Installing update", text, BOX_BAR);       // no close button: it runs to the end
     if (xTaskCreatePinnedToCore(&install_task, "fw_install", INSTALL_STACK, nullptr, 4, nullptr, 0) != pdPASS) {
         s_busy = false;
-        ui_message("Install failed", "Could not start the install task (internal RAM). Nothing was installed.");
+        ui_failure("Install failed", "Could not start the install task (internal RAM). Nothing was installed.");
     }
 }
 
@@ -504,20 +522,20 @@ bool run_update(bool &wifi_held)
     if (!Wifi::isConnected()) {
         ui_message("Firmware update", "Connecting to Wi-Fi...");
         if (!Wifi::wait()) {
-            ui_message("Wi-Fi not connected", Wifi::statusText());
+            ui_failure("Wi-Fi not connected", Wifi::statusText());
             return false;
         }
     }
     ui_message("Firmware update", "Checking for updates...");
     if (!Settings::fetchLatestVersion(info, err, sizeof(err))) {
-        ui_message("Update check failed", err);
+        ui_failure("Update check failed", err);
         return false;
     }
 
     if (compare_versions(Settings::getVersion(), info.version) >= 0) {
         snprintf(text, sizeof(text), "Firmware %s is up to date.\nLatest release: %s",
                  Settings::getVersionText(), info.tag);
-        ui_message("Up to date", text);
+        ui_success("Up to date", text);
         return false;
     }
 
@@ -526,7 +544,7 @@ bool run_update(bool &wifi_held)
                  "Firmware %s is available (installed: %s), but it cannot be installed over the air.\n\n"
                  "Update the watch from a computer, over USB.",
                  info.tag, Settings::getVersionText());
-        ui_message("USB update required", text);
+        ui_failure("USB update required", text);
         return false;
     }
 
@@ -535,7 +553,7 @@ bool run_update(bool &wifi_held)
                  "Firmware %s is available, but the update server gives no SHA-256 for it (file.hash).\n\n"
                  "It cannot be verified, so it is not downloaded.",
                  info.tag);
-        ui_message("Update refused", text);
+        ui_failure("Update refused", text);
         return false;
     }
 
@@ -545,7 +563,7 @@ bool run_update(bool &wifi_held)
                  "Firmware %s is %lld KB, the update slot holds %lu KB.\n\n"
                  "Update the watch from a computer, over USB.",
                  info.tag, (long long)(info.size / 1024), (unsigned long)(slot->size / 1024));
-        ui_message("Update refused", text);
+        ui_failure("Update refused", text);
         return false;
     }
 
@@ -554,12 +572,12 @@ bool run_update(bool &wifi_held)
                  "Firmware %s is available (installed: %s).\n\n"
                  "An SD card is mandatory to download it: insert one, restart the watch and check again.",
                  info.tag, Settings::getVersionText());
-        ui_message("SD card required", text);
+        ui_failure("SD card required", text);
         return false;
     }
     if (mkdir(TEMP_DIR, 0775) != 0 && errno != EEXIST) {
         snprintf(text, sizeof(text), "Cannot create %s on the SD card (errno %d).", TEMP_DIR, errno);
-        ui_message("Download failed", text);
+        ui_failure("Download failed", text);
         return false;
     }
     char name[64];
@@ -593,11 +611,11 @@ bool run_update(bool &wifi_held)
         snprintf(text, sizeof(text), "Downloading %s...", info.tag);
         ui_box("Firmware update", text, BOX_CLOSE | BOX_BAR);
         if (!download_firmware(info, path, err, sizeof(err))) {
-            ui_message("Download failed", err);
+            ui_failure("Download failed", err);
             return false;
         }
         if (!hash_file(path, info.tag, digest, err, sizeof(err))) {
-            ui_message("Verification failed", err);
+            ui_failure("Verification failed", err);
             return false;
         }
         if (memcmp(digest, info.sha256, SHA256_LEN) != 0) {
@@ -608,7 +626,7 @@ bool run_update(bool &wifi_held)
                      "The downloaded %s does not match the published SHA-256 hash.\n\n"
                      "The file was deleted, nothing was installed. Check again to retry.",
                      info.tag);
-            ui_message("Download corrupted", text);
+            ui_failure("Download corrupted", text);
             return false;
         }
     }
@@ -639,6 +657,7 @@ bool run_update(bool &wifi_held)
     memcpy(s_install.sha256, info.sha256, SHA256_LEN);
     s_busy = false;                                   // until the answer: install_confirmed() takes it again
     create_confirm_prompt(text, install_confirmed, install_cancelled);
+    Sound::playTune(Sound::Tune::SUCCESS);            // downloaded and verified
     return true;
 }
 
@@ -766,7 +785,7 @@ bool Settings::fetchLatestVersion(UpdateInfo &out, char *err, size_t err_len)
 void Settings::checkForUpdates()
 {
     if (isTimeSyncBusy()) {                           // one message box for both
-        ui_message("Firmware update", "The time update is running: try again when it ends.");
+        ui_failure("Firmware update", "The time update is running: try again when it ends.");
         return;
     }
     if (s_busy.exchange(true)) {
@@ -776,7 +795,7 @@ void Settings::checkForUpdates()
     // Wifi connects (or is already connected); the worker waits for it.
     if (!Wifi::start()) {
         s_busy = false;
-        ui_message("Wi-Fi required", Wifi::statusText());   // off, no network saved, or list invalid
+        ui_failure("Wi-Fi required", Wifi::statusText());   // off, no network saved, or list invalid
         return;
     }
 
@@ -796,7 +815,7 @@ void Settings::checkForUpdates()
     if (rc != 0) {
         Wifi::stop();
         s_busy = false;
-        ui_message("Update check failed", "Could not start the update task (memory).");
+        ui_failure("Update check failed", "Could not start the update task (memory).");
         return;
     }
     pthread_detach(thread);

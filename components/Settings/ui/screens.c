@@ -18,7 +18,7 @@
 }
 // #define USE_ICONS_SUBMENU_LABELS
 
-objects_t Settings_objects;
+Settings_objects_t Settings_objects;
 lv_obj_t *Settings_tick_value_change_obj;
 lv_obj_t *Settings_root_page;
 
@@ -431,6 +431,7 @@ void Settings_create_screen_main() {
                 section = lv_menu_section_create( sub_dev_page );
                 create_text(section, LV_SYMBOL_USB, "Developer Options", LV_MENU_ITEM_BUILDER_VARIANT_1);
                 create_switch(section, LV_SYMBOL_WARNING, "Enable Performance counter", get_developer_performance_value());
+                create_switch(section, LV_SYMBOL_ENVELOPE, "Enable ROM logging on boot", get_rom_logging_value());
                 create_switch(section, LV_SYMBOL_REFRESH, "Enable Full Refresh", get_full_refresh_value());
                 create_button(section, "Reboot Watch", &settings_reboot, 0);
             }

@@ -49,9 +49,9 @@ typedef struct _objects_t {
     lv_obj_t *fft_n_peaks_container;
     lv_obj_t *fft_n_peaks_options_label;
     lv_obj_t *fft_peaks_n_selector;
-} objects_t;
+} Sonometer_objects_t;
 
-extern objects_t Sonometer_objects;
+extern Sonometer_objects_t Sonometer_objects;
 
 typedef struct {
     lv_scale_section_t *low;
@@ -61,9 +61,9 @@ typedef struct {
     lv_scale_section_t *bass;
     lv_scale_section_t *mids;
     lv_scale_section_t *highs;
-} screen_main_state_t;
+} Sonometer_screen_main_state_t;
 
-extern screen_main_state_t Sonometer_screen_main_state;
+extern Sonometer_screen_main_state_t Sonometer_screen_main_state;
 
 void Sonometer_create_screen_main();
 void Sonometer_tick_screen_main();

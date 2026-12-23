@@ -39,6 +39,10 @@ void set_full_refresh_value(bool enable);
 bool get_developer_performance_value(void);
 void set_developer_performance_value(bool value);
 
+// Developer > "Enable ROM logging on boot" (also missing from actions.h)
+bool get_rom_logging_value(void);
+void set_rom_logging_value(bool value);
+
 // WiFi > "Disable WiFi on boot" and the IP address row (also missing from actions.h)
 bool get_wifi_disable_on_boot_value(void);
 void set_wifi_disable_on_boot_value(bool value);
